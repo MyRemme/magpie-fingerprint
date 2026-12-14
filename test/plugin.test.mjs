@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildRequest } from "lmfpd-sdk";
@@ -14,8 +14,20 @@ import {
   validateDetectInput,
 } from "../lib/detect.mjs";
 import { createJobManager } from "../lib/jobs.mjs";
-import { parseMagpieCatalog, pickRecommendedApi, updateProviderNames } from "../lib/magpie.mjs";
-import { isAnomalyVerdict, notifyIfAnomaly } from "../lib/notify.mjs";
+import {
+  parseMagpieCatalog,
+  pickRecommendedApi,
+  resolveProviderIcon,
+  updateProviderIcons,
+  updateProviderNames,
+} from "../lib/magpie.mjs";
+import {
+  buildWindowsToastPayload,
+  isAnomalyVerdict,
+  notifyIfAnomaly,
+  TOAST_APP_ID,
+  TOAST_APP_NAME,
+} from "../lib/notify.mjs";
 import { createScheduler } from "../lib/schedule.mjs";
 import {
   isDpapiSupported,
@@ -814,5 +826,181 @@ describe("loopback server security, SSE & scheduler", () => {
       jobs.stopAll();
       server.stop();
     }
+  });
+
+  test("retries an interrupted sample via /api/detect/retry-sample and auto-scores once all 3 complete", async () => {
+    const dir = makeTempDir();
+    const store = createStore({ dataDir: dir });
+
+    const mockRun = async (cfg, opts) => {
+      const s0 = { index: 0, state: "complete", count: 310, expected_count: 310, first_byte_ms: 120, language: "en", parsedText: "1, 2, 3" };
+      const s1 = { index: 1, state: "failed", count: 12, expected_count: 320, first_byte_ms: null, error: "Upstream 502", language: "zh", parsedText: null };
+      const s2 = { index: 2, state: "complete", count: 305, expected_count: 305, first_byte_ms: 140, language: "fr", parsedText: "4, 5, 6" };
+      opts.onSample?.(0, s0);
+      opts.onSample?.(1, s1);
+      opts.onSample?.(2, s2);
+      const partial = makeAnalysis({ decision: "partial", probability: null, used_outputs: 2 });
+      return {
+        sourceMode: "external",
+        baseUrl: cfg.baseUrl,
+        claimedModel: cfg.model,
+        claimedDisplayName: "",
+        api: cfg.api,
+        effort: "",
+        durationMs: 300,
+        samples: [s0, s1, s2],
+        analysis: { ...partial, topResults: partial.results },
+        verdict: evaluateVerdict(cfg.model, partial, [s0, s1, s2]),
+        error: null,
+      };
+    };
+
+    const retriedIndices = [];
+    const mockSingleSample = async (_cfg, opts) => {
+      retriedIndices.push(opts.index);
+      opts.onSample?.({ index: opts.index, state: "streaming", count: 150, expected_count: 318, first_byte_ms: 95 });
+      const doneSample = {
+        index: opts.index,
+        state: "complete",
+        count: 318,
+        expected_count: 318,
+        first_byte_ms: 95,
+        language: "ko",
+        parsedText: "7, 8, 9",
+        response_model: "deepseek-v4-flash",
+      };
+      return { sample: doneSample, builtAt: "2026-12-11T00:00:00Z", bankSource: "online", durationMs: 120, error: null };
+    };
+
+    const scoredCounts = [];
+    const mockScoreSamples = async (cfg, samples) => {
+      const completeCount = samples.filter((s) => s.state === "complete").length;
+      scoredCounts.push(completeCount);
+      const full = makeAnalysis({ decision: "scored", probability: 0.94, used_outputs: completeCount });
+      return {
+        sourceMode: "external",
+        baseUrl: cfg.baseUrl,
+        claimedModel: cfg.model,
+        claimedDisplayName: "",
+        api: cfg.api,
+        effort: "",
+        durationMs: 420,
+        samples,
+        analysis: { ...full, topResults: full.results },
+        verdict: evaluateVerdict(cfg.model, full, samples),
+        error: null,
+      };
+    };
+
+    const jobs = createJobManager({
+      store,
+      runDetectionImpl: mockRun,
+      runSingleSampleImpl: mockSingleSample,
+      scoreSamplesImpl: mockScoreSamples,
+      notifyImpl: () => ({ sent: false }),
+    });
+    const scheduler = createScheduler({ store, jobs });
+    const server = createLoopbackServer({
+      port: 0,
+      store,
+      jobs,
+      scheduler,
+      notifyImpl: async () => ({ sent: false, reason: "Windows 通知已关闭" }),
+    });
+    server.start();
+    activeServers.push(server);
+
+    const base = `http://127.0.0.1:${server.port}`;
+
+    // 1. Initial detection finishes with sample #2 failed (partial / insufficient)
+    const startRes = await localFetch(`${base}/api/detect`, {
+      method: "POST",
+      headers: { [TOKEN_HEADER]: server.token, "content-type": "application/json" },
+      body: JSON.stringify({
+        baseUrl: "https://api.example.com/v1",
+        apiKey: "sk-retry-test",
+        model: "deepseek-v4-flash",
+        api: "chat_completions",
+        count: 3,
+      }),
+    });
+    expect(startRes.status).toBe(202);
+    await new Promise((r) => setTimeout(r, 40));
+
+    const snap1 = await (await localFetch(`${base}/api/jobs/current`, { headers: { [TOKEN_HEADER]: server.token } })).json();
+    expect(snap1.manualJob.status).toBe("done");
+    expect(snap1.manualJob.samples[1].state).toBe("failed");
+    expect(snap1.manualJob.result.verdict.code).toBe("insufficient");
+
+    // 2. Retry sample index 1 -> automatically re-scores all 3 samples into a calibrated match verdict
+    const retryRes = await localFetch(`${base}/api/detect/retry-sample`, {
+      method: "POST",
+      headers: { [TOKEN_HEADER]: server.token, "content-type": "application/json" },
+      body: JSON.stringify({ jobId: snap1.manualJob.id, index: 1 }),
+    });
+    expect(retryRes.status).toBe(202);
+    await new Promise((r) => setTimeout(r, 50));
+
+    const snap2 = await (await localFetch(`${base}/api/jobs/current`, { headers: { [TOKEN_HEADER]: server.token } })).json();
+    expect(retriedIndices).toEqual([1]);
+    expect(scoredCounts).toEqual([3]);
+    expect(snap2.manualJob.status).toBe("done");
+    expect(snap2.manualJob.samples.every((s) => s.state === "complete")).toBe(true);
+    expect(snap2.manualJob.result.analysis.decision).toBe("scored");
+    expect(snap2.manualJob.result.verdict.code).toBe("match");
+    // Ensure apiKey is never exposed in manualJob or exported history
+    expect(JSON.stringify(snap2)).not.toContain("sk-retry-test");
+
+    // 3. /api/notify/test surfaces real failure status when toast fails instead of faking ok:true
+    const toastRes = await localFetch(`${base}/api/notify/test`, {
+      method: "POST",
+      headers: { [TOKEN_HEADER]: server.token },
+    });
+    expect(toastRes.status).toBe(500);
+    const toastJson = await toastRes.json();
+    expect(toastJson.ok).toBe(false);
+    expect(toastJson.error).toContain("Windows 通知已关闭");
+
+    jobs.stopAll();
+    scheduler.stop();
+  });
+
+  test("builds Windows Toast payload with custom plugin AUMID, app name, and icon URI", () => {
+    const payload = buildWindowsToastPayload({
+      title: "模型指纹检测",
+      body: "桌面异常通知测试成功。检出疑似降级或替换时将自动提醒。",
+    });
+    expect(payload.appId).toBe(TOAST_APP_ID);
+    expect(payload.displayName).toBe(TOAST_APP_NAME);
+    expect(payload.displayName).toBe("模型指纹检测");
+    expect(payload.iconPath.endsWith("icon.png")).toBe(true);
+    expect(payload.xml).toContain('placement="appLogoOverride"');
+    expect(payload.xml).toContain("模型指纹检测");
+    // Verify Base64 round-trip preserves Chinese XML intact
+    const b64 = Buffer.from(JSON.stringify(payload), "utf8").toString("base64");
+    const decoded = JSON.parse(Buffer.from(b64, "base64").toString("utf8"));
+    expect(decoded.xml).toBe(payload.xml);
+  });
+
+  test("resolves provider icons from file:, /icons/, slug:, and rejects path traversal", () => {
+    const fakeMagpieDir = makeTempDir();
+    const iconsDir = join(fakeMagpieDir, "icons");
+    mkdirSync(iconsDir, { recursive: true });
+    writeFileSync(join(iconsDir, "testprov.png"), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+
+    updateProviderIcons(
+      {
+        "unit-file-prov": "file:testprov.png",
+        "unit-url-prov": "http://wails.localhost/icons/testprov.png",
+        "unit-slug-prov": "slug:deepseek-color",
+        "unit-evil-prov": "file:../../providers.json",
+      },
+      { magpieDir: fakeMagpieDir },
+    );
+
+    expect(resolveProviderIcon("unit-file-prov")).toMatch(/^data:image\/png;base64,/);
+    expect(resolveProviderIcon("unit-url-prov")).toMatch(/^data:image\/png;base64,/);
+    expect(resolveProviderIcon("unit-slug-prov")).toBe("slug:deepseek-color");
+    expect(resolveProviderIcon("unit-evil-prov")).toBe("");
   });
 });

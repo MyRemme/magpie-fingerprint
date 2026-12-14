@@ -64,6 +64,32 @@
   let dark = false;
   let savedOptions = {};
   let providerCount = 0;
+  let providerMap = {};
+  let providerIconMap = {};
+
+  function normalizeProviderIcon(raw) {
+    const icon = String(raw || "").trim();
+    if (!icon) return "";
+    if (/^data:image\/(svg\+xml|png|webp|jpeg|gif|x-icon);/i.test(icon) && icon.length <= 512 * 1024) {
+      return icon;
+    }
+    if (/^https:\/\//i.test(icon) && icon.length <= 2048) {
+      return icon;
+    }
+    if (/^file:[a-zA-Z0-9._-]+$/.test(icon) && !icon.includes("..")) {
+      return icon;
+    }
+    const localMatch = icon.match(
+      /^(?:(?:https?:\/\/(?:127\.0\.0\.1|localhost|wails\.localhost)(?::\d+)?|wails:\/\/localhost)?\/)?icons\/([a-zA-Z0-9._-]+)$/i,
+    );
+    if (localMatch && !localMatch[1].includes("..")) {
+      return `file:${localMatch[1]}`;
+    }
+    if (/^[a-zA-Z0-9._-]{1,64}$/.test(icon)) {
+      return `slug:${icon}`;
+    }
+    return "";
+  }
 
   function pickLang(raw) {
     return String(raw || "").toLowerCase().startsWith("zh") ? "zh" : "en";
@@ -214,6 +240,19 @@
     target.searchParams.set("lang", lang);
     target.searchParams.set("theme", dark ? "dark" : "light");
     target.hash = "ctx=" + encodeThemeHash();
+    // Pass non-credential provider names & icon references via in-memory window.name
+    // (never placed in the URL hash; cleared immediately by the workbench on bootstrap).
+    try {
+      if (Object.keys(providerMap).length || Object.keys(providerIconMap).length) {
+        window.name = JSON.stringify({
+          __magpieFpCtx: 1,
+          providers: providerMap,
+          providerIcons: providerIconMap,
+        });
+      }
+    } catch {
+      // ignore window.name quota errors
+    }
     location.assign(target.href);
   }
 
@@ -295,6 +334,18 @@
         const provs = await magpie.read("providers:list");
         const list = Array.isArray(provs) ? provs : Array.isArray(provs?.providers) ? provs.providers : [];
         providerCount = list.length;
+        providerMap = {};
+        providerIconMap = {};
+        for (const p of list) {
+          const id = String(p?.id || p?.key || "").trim();
+          if (!id) continue;
+          const name = String(p?.name || p?.label || p?.title || "").trim();
+          if (name) providerMap[id] = name;
+          const icon = normalizeProviderIcon(
+            p?.icon || p?.iconUrl || p?.icon_url || p?.iconData || p?.logo || p?.avatar,
+          );
+          if (icon) providerIconMap[id] = icon;
+        }
       } catch {
         // providers:list optional; workbench still fetches /v1/models directly
       }

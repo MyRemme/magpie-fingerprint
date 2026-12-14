@@ -17,7 +17,26 @@
     }
   }
 
-  const shellCtx = parseHashContext();
+  function consumeWindowNameContext() {
+    try {
+      const raw = window.name;
+      if (!raw || !raw.startsWith("{")) return null;
+      const parsed = JSON.parse(raw);
+      if (!parsed || parsed.__magpieFpCtx !== 1) return null;
+      window.name = "";
+      return parsed;
+    } catch {
+      return null;
+    }
+  }
+
+  const hashCtx = parseHashContext();
+  const winCtx = consumeWindowNameContext();
+  const shellCtx = {
+    ...(hashCtx || {}),
+    ...(winCtx?.providers ? { providers: winCtx.providers } : {}),
+    ...(winCtx?.providerIcons ? { providerIcons: winCtx.providerIcons } : {}),
+  };
   let lang = (shellCtx?.lang || urlParams.get("lang") || navigator.language || "zh")
     .toLowerCase()
     .startsWith("zh")
@@ -174,7 +193,22 @@
       savedSchedule: "调度设置已保存。",
       savedPrefs: "参考库与通知设置已保存。",
       bankRefreshed: "参考库已更新：",
+      toastSending: "正在发送 Windows 桌面测试通知…",
       toastSent: "已发送 Windows 桌面测试通知。",
+      toastFailed: "桌面通知发送失败，请检查 Windows 通知设置。",
+      retrySample: "重新尝试",
+      retryingSample: "重测中…",
+      state_queued: "排队中",
+      state_waiting: "等待响应",
+      state_streaming: "生成中",
+      state_complete: "完成",
+      state_truncated: "已截断",
+      state_failed: "中断",
+      state_cancelled: "已取消",
+      job_running: "检测中",
+      job_done: "已完成",
+      job_error: "异常",
+      job_cancelled: "已取消",
       copied: "已复制到剪贴板。",
       probing: "正在轻量探测可用协议…",
       probeHit: "探测成功，已切换为：",
@@ -303,7 +337,22 @@
       savedSchedule: "Schedule saved.",
       savedPrefs: "Bank & alert settings saved.",
       bankRefreshed: "Reference bank updated: ",
+      toastSending: "Sending test Windows Toast…",
       toastSent: "Test Windows Toast sent.",
+      toastFailed: "Failed to send desktop notification. Check Windows notification settings.",
+      retrySample: "Retry",
+      retryingSample: "Retrying…",
+      state_queued: "Queued",
+      state_waiting: "Waiting",
+      state_streaming: "Streaming",
+      state_complete: "Complete",
+      state_truncated: "Truncated",
+      state_failed: "Failed",
+      state_cancelled: "Cancelled",
+      job_running: "Running",
+      job_done: "Done",
+      job_error: "Error",
+      job_cancelled: "Cancelled",
       copied: "Copied to clipboard.",
       probing: "Probing protocols…",
       probeHit: "Detected protocol: ",
@@ -1170,6 +1219,7 @@
         count: 0,
         expected_count: 0,
       })),
+      { allowRetry: false },
     );
     $("progress-section").scrollIntoView?.({ behavior: "smooth", block: "nearest" });
 
@@ -1252,15 +1302,26 @@
     return `<span class="tag info">${escapeHtml(t(`lang_${code}`))}</span>`;
   }
 
-  function renderSamples(samples = []) {
+  function sampleStateLabel(state) {
+    const key = `state_${state}`;
+    return (I18N[lang] && I18N[lang][key]) || (I18N.en && I18N.en[key]) || String(state || "");
+  }
+
+  function jobStatusLabel(status) {
+    const key = `job_${status}`;
+    return (I18N[lang] && I18N[lang][key]) || (I18N.en && I18N.en[key]) || String(status || "");
+  }
+
+  function renderSamples(samples = [], { allowRetry = Boolean(currentManualJob?.id) } = {}) {
     $("samples-tiles").innerHTML = samples
       .map((s, idx) => {
         const exp = s.expected_count || 300;
         const pct = Math.min(100, Math.round(((s.count || 0) / exp) * 100));
+        const isInterrupted = s.state === "failed" || s.state === "cancelled";
         const barCls =
           s.state === "complete"
             ? "ok"
-            : s.state === "failed" || s.state === "cancelled"
+            : isInterrupted
               ? "bad"
               : s.state === "truncated"
                 ? "warn"
@@ -1268,20 +1329,25 @@
         const tagCls =
           s.state === "complete"
             ? "ok"
-            : s.state === "failed"
+            : s.state === "failed" || s.state === "cancelled"
               ? "danger"
               : s.state === "truncated"
                 ? "warn"
-                : s.state === "streaming"
+                : s.state === "streaming" || s.state === "waiting"
                   ? "info"
                   : "";
+        const retryBtnHtml =
+          allowRetry && isInterrupted
+            ? `<button type="button" class="secondary tile-retry-btn" data-retry-sample="${idx}">${escapeHtml(t("retrySample"))}</button>`
+            : "";
         return `
           <div class="tile">
             <div class="tile-top">
               <strong>#${idx + 1}</strong>
               <span class="tile-badges">
                 ${langBadgeHtml(s.language)}
-                <span class="tag ${tagCls}">${escapeHtml(s.state)}</span>
+                <span class="tag ${tagCls}">${escapeHtml(sampleStateLabel(s.state))}</span>
+                ${retryBtnHtml}
               </span>
             </div>
             <span class="bar"><i class="${barCls}" style="width:${pct}%"></i></span>
@@ -1295,6 +1361,27 @@
       })
       .join("");
   }
+
+  $("samples-tiles").addEventListener("click", async (e) => {
+    const btn = e.target.closest("button[data-retry-sample]");
+    if (!btn || btn.disabled || !currentManualJob?.id) return;
+    const index = Number(btn.dataset.retrySample);
+    if (!Number.isInteger(index)) return;
+    hideMsg();
+    btn.disabled = true;
+    btn.textContent = t("retryingSample");
+    try {
+      const data = await apiFetch("/api/detect/retry-sample", {
+        method: "POST",
+        body: { jobId: currentManualJob.id, index },
+      });
+      if (data?.job) renderManualJob(data.job);
+    } catch (err) {
+      btn.disabled = false;
+      btn.textContent = t("retrySample");
+      showMsg(err.message, "danger");
+    }
+  });
 
   function stopElapsedTimer() {
     if (elapsedTimer) {
@@ -1343,8 +1430,8 @@
     const label = job.providerName
       ? `${job.providerName} · ${job.claimedDisplayName || job.claimedModel}`
       : job.claimedModel;
-    $("progress-meta").textContent = `${label} · ${job.api} · ${job.status}`;
-    renderSamples(job.samples || []);
+    $("progress-meta").textContent = `${label} · ${job.api} · ${jobStatusLabel(job.status)}`;
+    renderSamples(job.samples || [], { allowRetry: Boolean(job.id) });
 
     const res = job.result;
     if (!res) {
@@ -1411,7 +1498,7 @@
       <div class="challenge-card">
         <div class="challenge-head">
           <strong>#${idx + 1} · ${s.count}/${s.expected_count || "—"} ${s.first_byte_ms != null ? `· TTFB ${Math.round(s.first_byte_ms)}ms` : ""}</strong>
-          <span class="tile-badges">${langBadgeHtml(s.language)}<span class="tag">${escapeHtml(s.state)}</span></span>
+          <span class="tile-badges">${langBadgeHtml(s.language)}<span class="tag">${escapeHtml(sampleStateLabel(s.state))}</span></span>
         </div>
         ${s.challengePrompt ? `<p class="challenge-prompt">${escapeHtml(s.challengePrompt)}</p>` : ""}
         <pre class="challenge-nums">${escapeHtml(s.parsedText || s.error || "—")}</pre>
@@ -1524,15 +1611,26 @@
   });
 
   $("btn-test-toast").addEventListener("click", async () => {
+    const btn = $("btn-test-toast");
+    const msg = $("prefs-msg");
+    btn.disabled = true;
+    msg.textContent = t("toastSending");
+    msg.className = "inline-msg";
+    msg.hidden = false;
     try {
-      await apiFetch("/api/notify/test", { method: "POST" });
-      $("prefs-msg").textContent = t("toastSent");
-      $("prefs-msg").className = "inline-msg";
-      $("prefs-msg").hidden = false;
+      const data = await apiFetch("/api/notify/test", { method: "POST" });
+      if (!data?.ok) {
+        throw new Error(data?.error || data?.result?.reason || t("toastFailed"));
+      }
+      msg.textContent = t("toastSent");
+      msg.className = "inline-msg";
+      msg.hidden = false;
     } catch (err) {
-      $("prefs-msg").textContent = err.message;
-      $("prefs-msg").className = "inline-msg danger";
-      $("prefs-msg").hidden = false;
+      msg.textContent = err?.message || t("toastFailed");
+      msg.className = "inline-msg danger";
+      msg.hidden = false;
+    } finally {
+      btn.disabled = false;
     }
   });
 
@@ -2010,7 +2108,7 @@
     } else if (eventName === "sample") {
       if (payload.source === "manual" && currentManualJob && currentManualJob.id === payload.jobId) {
         currentManualJob.samples[payload.index] = payload.sample;
-        renderSamples(currentManualJob.samples);
+        renderSamples(currentManualJob.samples, { allowRetry: Boolean(currentManualJob.id) });
       }
     } else if (eventName === "auto_update") {
       renderAutoJob(payload);
