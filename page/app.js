@@ -70,10 +70,11 @@
   }
 
   function serviceBaseUrl() {
-    const fallbackPort = (() => {
+    const savedPort = (() => {
       const p = Number(savedOptions?.port);
-      return Number.isInteger(p) && p >= 1024 && p <= 65535 ? p : DEFAULT_PORT;
+      return Number.isInteger(p) && p >= 1024 && p <= 65535 ? p : null;
     })();
+    const fallbackPort = savedPort ?? DEFAULT_PORT;
     const injected = window.magpie?.service;
     if (typeof injected === "string" && /^https?:\/\//.test(injected)) {
       try {
@@ -81,8 +82,12 @@
         // On Windows Wails, virtual host wails.localhost has no TCP listener on custom ports;
         // always target real loopback 127.0.0.1 for the local Bun service.
         if (u.hostname === "wails.localhost" || u.hostname.endsWith(".wails.localhost")) {
-          const port = u.port || String(fallbackPort);
+          const port = savedPort ? String(savedPort) : u.port || String(fallbackPort);
           return `http://127.0.0.1:${port}`;
+        }
+        if (savedPort && (u.hostname === "127.0.0.1" || u.hostname === "localhost")) {
+          u.port = String(savedPort);
+          return u.origin;
         }
         return injected.replace(/\/+$/, "");
       } catch {
@@ -144,14 +149,22 @@
    */
   async function verifyPluginService(baseUrl) {
     let cspBlocked = false;
+    let resolveViolation = null;
+    const violationSeen = new Promise((resolve) => {
+      resolveViolation = resolve;
+    });
     const onViolation = (ev) => {
-      if (String(ev.violatedDirective || ev.effectiveDirective || "").includes("connect-src")) {
+      const dir = String(ev.effectiveDirective || ev.violatedDirective || "").toLowerCase();
+      if (dir.includes("connect-src") || dir.includes("default-src")) {
         cspBlocked = true;
+        resolveViolation?.(true);
       }
     };
-    document.addEventListener("securitypolicyviolation", onViolation);
+    window.addEventListener("securitypolicyviolation", onViolation, true);
+    document.addEventListener("securitypolicyviolation", onViolation, true);
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 1800);
+    let cspWaitTimer = null;
     try {
       const res = await fetch(`${baseUrl}/api/identity`, {
         method: "GET",
@@ -165,10 +178,23 @@
       }
       return { status: "other" };
     } catch {
+      // Per W3C CSP3, fetch() rejects on the microtask queue before the queued
+      // securitypolicyviolation task fires. Yield briefly so CSP connect-src 'none'
+      // in Magpie's sandbox iframe is reliably detected before removing listeners.
+      if (!cspBlocked) {
+        await Promise.race([
+          violationSeen,
+          new Promise((resolve) => {
+            cspWaitTimer = setTimeout(resolve, 150);
+          }),
+        ]);
+      }
       return { status: cspBlocked ? "csp_blocked" : "unreachable" };
     } finally {
       clearTimeout(timer);
-      document.removeEventListener("securitypolicyviolation", onViolation);
+      if (cspWaitTimer) clearTimeout(cspWaitTimer);
+      window.removeEventListener("securitypolicyviolation", onViolation, true);
+      document.removeEventListener("securitypolicyviolation", onViolation, true);
     }
   }
 

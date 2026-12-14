@@ -576,6 +576,26 @@ describe("loopback server security, SSE & scheduler", () => {
     expect(idJson.plugin).toBe("magpie-fingerprint");
     expect(idJson.signature).toBe("magpie-fingerprint-workbench-v1");
 
+    // /api/identity allows Magpie host origins (wails.localhost / local gateway / null) with exact ACAO,
+    // while still rejecting external origins
+    const wailsId = await localFetch(`http://127.0.0.1:${testPort}/api/identity`, {
+      headers: { origin: "http://wails.localhost" },
+    });
+    expect(wailsId.status).toBe(200);
+    expect(wailsId.headers.get("access-control-allow-origin")).toBe("http://wails.localhost");
+
+    const localGwId = await localFetch(`http://127.0.0.1:${testPort}/api/identity`, {
+      headers: { origin: "http://127.0.0.1:3425" },
+    });
+    expect(localGwId.status).toBe(200);
+    expect(localGwId.headers.get("access-control-allow-origin")).toBe("http://127.0.0.1:3425");
+
+    const evilId = await localFetch(`http://127.0.0.1:${testPort}/api/identity`, {
+      headers: { origin: "https://evil.example" },
+    });
+    expect(evilId.status).toBe(403);
+    expect(evilId.headers.get("access-control-allow-origin")).toBeNull();
+
     const res = await localFetch(`http://127.0.0.1:${testPort}/api/health`, {
       headers: { [TOKEN_HEADER]: tok },
     });
