@@ -149,6 +149,59 @@ describe("verdict & normalization", () => {
     const vPartial = evaluateVerdict("deepseek-v4-flash", makeAnalysis({ decision: "partial", probability: null }));
     expect(vPartial.code).toBe("insufficient");
   });
+
+  test("does not treat lmfpd-sdk reference-calibrated-ranking disclaimer as insufficient evidence", () => {
+    const calibratedDisclaimer = {
+      insufficient: true,
+      label: "Calibrated ranking",
+      reason: "Confidence is a closed-set probability within the reference bank.",
+      threshold: null,
+      method: "reference-calibrated-ranking",
+    };
+
+    const vMatch = evaluateVerdict(
+      "deepseek-v4-flash",
+      makeAnalysis({ probability: 0.986, evidence: calibratedDisclaimer }),
+    );
+    expect(vMatch.code).toBe("match");
+    expect(vMatch.severity).toBe("ok");
+
+    const vFam = evaluateVerdict(
+      "deepseek-v4-pro",
+      makeAnalysis({ probability: 0.986, evidence: calibratedDisclaimer }),
+    );
+    expect(vFam.code).toBe("family_mismatch");
+    expect(vFam.severity).toBe("warn");
+
+    const vMis = evaluateVerdict(
+      "claude-opus-4.5",
+      makeAnalysis({ probability: 0.986, evidence: calibratedDisclaimer }),
+    );
+    expect(vMis.code).toBe("mismatch");
+    expect(vMis.severity).toBe("danger");
+
+    const vLowProb = evaluateVerdict(
+      "deepseek-v4-flash",
+      makeAnalysis({ probability: 0.35, evidence: calibratedDisclaimer }),
+    );
+    expect(vLowProb.code).toBe("insufficient");
+
+    const vUncal = evaluateVerdict(
+      "deepseek-v4-flash",
+      makeAnalysis({
+        probability: null,
+        probability_status: "uncalibrated",
+        evidence: {
+          insufficient: true,
+          label: "Uncalibrated ranking",
+          reason: "The confidence calibration does not match this detector.",
+          threshold: null,
+          method: "uncalibrated-ranking",
+        },
+      }),
+    );
+    expect(vUncal.code).toBe("insufficient");
+  });
 });
 
 describe("secrets & url validation", () => {
