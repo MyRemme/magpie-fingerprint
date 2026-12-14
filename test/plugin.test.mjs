@@ -310,6 +310,84 @@ describe("magpie provider catalog & routing adaptation", () => {
     expect(cfg.claimedModel).toBe("gpt-6.2-sol");
     expect(cfg.apiKey).toBe("magpie-fingerprint");
   });
+
+  test("deduplicates bareModelIDs aliases and avoids fake providers from slashes in bare IDs", () => {
+    const cat = parseMagpieCatalog([
+      {
+        id: "group/deepseek-v4.1-flash",
+        display_name: "DeepSeek V4.1 Flash",
+        magpie_label: "DeepSeek V4.1 Flash",
+        owned_by: "bailian-token-plan",
+        native_endpoints: ["/v1/chat/completions"],
+      },
+      {
+        id: "codex/gpt-6.3-astra",
+        display_name: "GPT-6.3 Astra",
+        magpie_label: "GPT-6.3 Astra",
+        owned_by: "codex",
+        native_endpoints: ["/v1/responses"],
+      },
+      {
+        id: "magnitude/hf:ISTA-DASLab/Qwen4-35B.gguf",
+        display_name: "Qwen 4 35B",
+        magpie_label: "Qwen 4 35B",
+        owned_by: "magnitude",
+        native_endpoints: ["/v1/chat/completions"],
+      },
+      {
+        id: "gpt-6.3-astra",
+        display_name: "GPT-6.3 Astra",
+        magpie_label: "GPT-6.3 Astra",
+        owned_by: "codex",
+        native_endpoints: ["/v1/responses"],
+      },
+      {
+        id: "hf:ISTA-DASLab/Qwen4-35B.gguf",
+        display_name: "Qwen 4 35B",
+        magpie_label: "Qwen 4 35B",
+        owned_by: "magnitude",
+        native_endpoints: ["/v1/chat/completions"],
+      },
+      {
+        id: "deepseek-v4.1-flash",
+        display_name: "DeepSeek V4.1 Flash",
+        magpie_label: "DeepSeek V4.1 Flash",
+        owned_by: "bailian-token-plan",
+        native_endpoints: ["/v1/chat/completions"],
+      },
+      {
+        id: "openrouter/anthropic/claude-3.5-sonnet",
+        display_name: "Claude 3.5 Sonnet",
+        magpie_label: "Claude 3.5 Sonnet",
+        owned_by: "anthropic",
+        native_endpoints: ["/v1/chat/completions"],
+      },
+      {
+        id: "standalone-bare-model",
+        display_name: "Standalone Bare",
+        magpie_label: "Standalone Bare",
+        owned_by: "custom-bare",
+        native_endpoints: ["/v1/chat/completions"],
+      },
+    ]);
+
+    expect(cat.totalModels).toBe(5);
+    expect(cat.providers.map((p) => p.id).sort()).toEqual([
+      "codex",
+      "custom-bare",
+      "group",
+      "magnitude",
+      "openrouter",
+    ]);
+    const codexProv = cat.providers.find((p) => p.id === "codex");
+    expect(codexProv.models.map((m) => m.id)).toEqual(["codex/gpt-6.3-astra"]);
+    const magProv = cat.providers.find((p) => p.id === "magnitude");
+    expect(magProv.models.map((m) => m.id)).toEqual(["magnitude/hf:ISTA-DASLab/Qwen4-35B.gguf"]);
+    const orProv = cat.providers.find((p) => p.id === "openrouter");
+    expect(orProv.models.map((m) => m.id)).toEqual(["openrouter/anthropic/claude-3.5-sonnet"]);
+    const bareProv = cat.providers.find((p) => p.id === "custom-bare");
+    expect(bareProv.models.map((m) => m.id)).toEqual(["standalone-bare-model"]);
+  });
 });
 
 describe("lmfpd-sdk 4-protocol buildRequest sanity", () => {
