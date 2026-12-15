@@ -112,6 +112,7 @@
             </label>
           </div>
           <p id="probe-msg" class="muted-note" hidden></p>
+          <div id="e-bank-badge" class="model-meta" hidden></div>
         </div>
 
         <!-- Primary Action Bar with Quick Segmented Toggles -->
@@ -136,10 +137,10 @@
         <!-- Advanced Overrides -->
         <details class="advanced" style="margin-top:10px">
           <summary>
-            <span data-t="advancedOptions">高级选项（协议覆盖、精确 Effort、超时）</span>
+            <span data-t="advancedOptions">高级选项（协议覆盖、精确 Effort、服务档位、超时）</span>
             <svg class="chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
           </summary>
-          <div class="fields-grid three-col">
+          <div class="fields-grid two-col">
             <label class="field" id="m-api-wrap">
               <span data-t="protocol">调用协议</span>
               <select id="a-api">
@@ -156,6 +157,15 @@
                 <option value="low">low</option>
                 <option value="medium">medium</option>
                 <option value="high">high</option>
+              </select>
+            </label>
+            <label class="field">
+              <span data-t="serviceTier">服务档位 (Service Tier)</span>
+              <select id="a-service-tier">
+                <option value="">默认不传</option>
+                <option value="flex">flex</option>
+                <option value="fast">fast</option>
+                <option value="ultrafast">ultrafast</option>
               </select>
             </label>
             <label class="field">
@@ -244,6 +254,10 @@
             <span data-t="minProb">置信度下限</span>
             <input id="sch-min-prob" type="number" min="0.1" max="0.99" step="0.05" value="0.50" style="width:74px">
           </label>
+          <label class="switch-inline">
+            <input id="sch-auto-retry" class="slide-switch" type="checkbox" role="switch" checked>
+            <span data-t="autoRetryLabel">失败样本自动补测 1 次</span>
+          </label>
           <button id="btn-save-schedule" class="secondary small" type="button" data-t="save">保存</button>
         </div>
         <div id="auto-batch-box" class="batch-box" hidden></div>
@@ -278,7 +292,7 @@
       <div class="plugin-meta-grid">
         <div class="meta-cell">
           <span class="meta-label" data-t="metaVersion">版本</span>
-          <strong id="meta-version">v0.3.9</strong>
+          <strong id="meta-version">v0.4.0</strong>
         </div>
         <div class="meta-cell">
           <span class="meta-label" data-t="metaLicense">许可证</span>
@@ -341,10 +355,37 @@
           <h3 data-t="notifySectionTitle">异常桌面告警</h3>
           <button id="btn-test-toast" class="secondary small" type="button" data-t="testToast">测试桌面通知</button>
         </div>
-        <label class="switch-inline">
-          <input id="p-toast-enabled" class="slide-switch" type="checkbox" role="switch" checked>
-          <span data-t="toastEnabledLabel">检出疑似降级、跨家族替换或非模型输出时发送 Windows 桌面通知（Toast）</span>
-        </label>
+        <div class="fields">
+          <label class="switch-inline">
+            <input id="p-toast-enabled" class="slide-switch" type="checkbox" role="switch" checked>
+            <span data-t="toastEnabledLabel">检出疑似降级、跨家族替换或非模型输出时发送系统桌面通知（Windows / macOS / Linux）</span>
+          </label>
+          <label class="switch-inline">
+            <input id="p-notify-error" class="slide-switch" type="checkbox" role="switch">
+            <span data-t="notifyOnErrorLabel">渠道报错（HTTP 错误/超时/断连）时也发送告警</span>
+          </label>
+          <label class="inline-pair">
+            <span data-t="alertCooldownLabel">定时巡检相同异常冷却（分钟，0 为不去重）</span>
+            <input id="p-cooldown-mins" type="number" min="0" max="1440" value="60" style="width:88px">
+          </label>
+        </div>
+      </div>
+
+      <div class="settings-section">
+        <div class="section-heading" style="margin-bottom:8px">
+          <h3 data-t="webhookSectionTitle">Webhook 告警推送</h3>
+          <button id="btn-test-webhook" class="secondary small" type="button" data-t="testWebhook">测试 Webhook</button>
+        </div>
+        <div class="fields">
+          <label class="switch-inline">
+            <input id="p-webhook-enabled" class="slide-switch" type="checkbox" role="switch">
+            <span data-t="webhookEnabledLabel">启用 Webhook 推送（自动兼容飞书 / 钉钉 / 企业微信 / Discord / Slack / 通用 JSON）</span>
+          </label>
+          <label>
+            <span data-t="webhookUrlLabel">Webhook URL</span>
+            <input id="p-webhook-url" type="url" placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..." spellcheck="false" autocomplete="off">
+          </label>
+        </div>
       </div>
       <p id="prefs-msg" class="inline-msg" hidden></p>
     </div>
@@ -437,6 +478,27 @@
                 <option value="medium">medium</option>
                 <option value="high">high</option>
               </select>
+            </label>
+            <label>
+              <span data-t="serviceTier">服务档位 (Service Tier)</span>
+              <select id="t-service-tier">
+                <option value="">默认不传</option>
+                <option value="flex">flex</option>
+                <option value="fast">fast</option>
+                <option value="ultrafast">ultrafast</option>
+              </select>
+            </label>
+            <label>
+              <span data-t="targetParallel">样本并发数</span>
+              <select id="t-parallel">
+                <option value="3" selected>3（默认并发）</option>
+                <option value="2">2（中速）</option>
+                <option value="1">1（串行防 429 限流）</option>
+              </select>
+            </label>
+            <label>
+              <span data-t="timeoutSec">首字节超时（秒）</span>
+              <input id="t-timeout" type="number" min="10" max="600" value="120">
             </label>
             <label>
               <span data-t="targetInterval">体检周期</span>

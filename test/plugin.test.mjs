@@ -4,11 +4,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildRequest } from "lmfpd-sdk";
 import {
+  checkModelInBank,
   detectChallengeLanguage,
   evaluateVerdict,
   getDetector,
   getDetectorStatus,
   normalizeModelName,
+  probeProtocol,
+  readBankModelsFromDataBin,
+  readBankModelsFromOfflineDir,
   resetDetectorCache,
   SUPPORTED_APIS,
   validateDetectInput,
@@ -22,23 +26,37 @@ import {
   updateProviderNames,
 } from "../lib/magpie.mjs";
 import {
+  buildLinuxNotificationArgs,
+  buildMacOsNotificationArgs,
+  buildWebhookPayload,
   buildWindowsToastPayload,
   isAnomalyVerdict,
   notifyIfAnomaly,
+  sendWebhookNotification,
   TOAST_APP_ID,
   TOAST_APP_NAME,
+  validateWebhookUrl,
 } from "../lib/notify.mjs";
 import { createScheduler } from "../lib/schedule.mjs";
 import {
   isDpapiSupported,
   protectSecretDpapi,
+  protectSecretDpapiAsync,
   sanitizeTargetForClient,
   stripSecrets,
   unprotectSecretDpapi,
+  unprotectSecretDpapiAsync,
   validateBaseUrl,
 } from "../lib/secrets.mjs";
 import { createLoopbackServer, TOKEN_HEADER } from "../lib/server.mjs";
 import { createStore } from "../lib/store.mjs";
+import {
+  aggregateUsage,
+  applyOutputTokenCap,
+  attachMetricsToSamples,
+  extractUsageFromPayload,
+  withCleanStreamDrain,
+} from "../lib/stream-drain.mjs";
 import pluginEntry, { _internal as pluginInternal } from "../index.mjs";
 
 process.env.NO_PROXY = [process.env.NO_PROXY, "127.0.0.1", "localhost"].filter(Boolean).join(",");
@@ -951,6 +969,14 @@ describe("loopback server security, SSE & scheduler", () => {
     // Ensure apiKey is never exposed in manualJob or exported history
     expect(JSON.stringify(snap2)).not.toContain("sk-retry-test");
 
+    // Verify single-sample retry saved a distinct history record ID so `previous` links cleanly
+    const histAfterRetry = store.listHistory();
+    expect(histAfterRetry.total).toBe(2);
+    expect(histAfterRetry.items[0].id).not.toBe(histAfterRetry.items[1].id);
+    expect(histAfterRetry.items[0].previous?.id).toBe(histAfterRetry.items[1].id);
+    expect(histAfterRetry.items[0].previous?.verdictCode).toBe("insufficient");
+    expect(histAfterRetry.items[0].verdict.code).toBe("match");
+
     // 3. /api/notify/test surfaces real failure status when toast fails instead of faking ok:true
     const toastRes = await localFetch(`${base}/api/notify/test`, {
       method: "POST",
@@ -1002,5 +1028,552 @@ describe("loopback server security, SSE & scheduler", () => {
     expect(resolveProviderIcon("unit-url-prov")).toMatch(/^data:image\/png;base64,/);
     expect(resolveProviderIcon("unit-slug-prov")).toBe("slug:deepseek-color");
     expect(resolveProviderIcon("unit-evil-prov")).toBe("");
+  });
+});
+
+describe("stream drain, usage extraction & 499 prevention", () => {
+  test("drains SSE stream cleanly after SDK early cancel/abort so gateway sees 200 and usage is captured", async () => {
+    let serverCompleted = false;
+    let serverCancelled = false;
+    const mockGateway = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch() {
+        const enc = new TextEncoder();
+        const stream = new ReadableStream({
+          async start(controller) {
+            try {
+              controller.enqueue(
+                enc.encode(
+                  `data: ${JSON.stringify({ id: "chatcmpl-drain-1", model: "deepseek-v4.1-flash", choices: [{ index: 0, delta: { content: "1, 2, 3" } }] })}\n\n`,
+                ),
+              );
+              await new Promise((r) => setTimeout(r, 120));
+              controller.enqueue(
+                enc.encode(
+                  `data: ${JSON.stringify({ id: "chatcmpl-drain-1", model: "deepseek-v4.1-flash", choices: [], usage: { prompt_tokens: 92, completion_tokens: 345, total_tokens: 437 } })}\n\n`,
+                ),
+              );
+              controller.enqueue(enc.encode("data: [DONE]\n\n"));
+              controller.close();
+              serverCompleted = true;
+            } catch {
+              serverCancelled = true;
+            }
+          },
+          cancel() {
+            serverCancelled = true;
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { "content-type": "text/event-stream; charset=utf-8" },
+        });
+      },
+    });
+    activeServers.push(mockGateway);
+
+    const userCtrl = new AbortController();
+    const { records } = await withCleanStreamDrain(
+      { userSignal: userCtrl.signal, drainGraceMs: 5_000 },
+      async (ctx) => {
+        const sdkCtrl = new AbortController();
+        const res = await fetch(`http://127.0.0.1:${mockGateway.port}/v1/chat/completions`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            model: "deepseek-v4.1-flash",
+            messages: [{ role: "user", content: "Generate 300 integers." }],
+            stream: true,
+          }),
+          signal: AbortSignal.any([userCtrl.signal, sdkCtrl.signal]),
+        });
+        const reader = res.body.getReader();
+        const first = await reader.read();
+        expect(first.done).toBe(false);
+        // Simulate lmfpd-sdk early truncation: abort its internal controller & cancel reader!
+        sdkCtrl.abort();
+        await reader.cancel();
+        reader.releaseLock();
+        await ctx.waitForDrains();
+        return { records: ctx.records };
+      },
+    );
+
+    expect(serverCompleted).toBe(true);
+    expect(serverCancelled).toBe(false);
+    expect(records.length).toBe(1);
+    expect(records[0].streamDrained).toBe(true);
+    expect(records[0].usage).toEqual({
+      inputTokens: 92,
+      outputTokens: 345,
+      reasoningTokens: null,
+      totalTokens: 437,
+    });
+    expect(records[0].tokensPerSecond).toBeGreaterThan(0);
+
+    const attached = attachMetricsToSamples(
+      [{ index: 0, state: "truncated", response_id: "chatcmpl-drain-1", challengePrompt: "Generate 300 integers." }],
+      records,
+    );
+    expect(attached[0].usage.inputTokens).toBe(92);
+    expect(attached[0].usage.outputTokens).toBe(345);
+    const agg = aggregateUsage(attached);
+    expect(agg.inputTokens).toBe(92);
+    expect(agg.outputTokens).toBe(345);
+    expect(agg.totalTokens).toBe(437);
+  });
+
+  test("caps runaway stream with drainGraceMs and aborts immediately on user cancel", async () => {
+    let streamTimer = null;
+    const mockInfinite = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch() {
+        const enc = new TextEncoder();
+        const stream = new ReadableStream({
+          start(controller) {
+            controller.enqueue(enc.encode(`data: ${JSON.stringify({ choices: [{ delta: { content: "1," } }] })}\n\n`));
+            streamTimer = setInterval(() => {
+              try {
+                controller.enqueue(enc.encode(`data: ${JSON.stringify({ choices: [{ delta: { content: "2," } }] })}\n\n`));
+              } catch {
+                clearInterval(streamTimer);
+              }
+            }, 30);
+          },
+          cancel() {
+            if (streamTimer) clearInterval(streamTimer);
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        });
+      },
+    });
+    activeServers.push(mockInfinite);
+
+    // 1. Bounded drainGraceMs caps infinite stream
+    const started = Date.now();
+    const { records } = await withCleanStreamDrain({ drainGraceMs: 120 }, async (ctx) => {
+      const sdkCtrl = new AbortController();
+      const res = await fetch(`http://127.0.0.1:${mockInfinite.port}/v1/chat/completions`, {
+        method: "POST",
+        body: JSON.stringify({ messages: [{ role: "user", content: "hi" }] }),
+        signal: sdkCtrl.signal,
+      });
+      const reader = res.body.getReader();
+      await reader.read();
+      sdkCtrl.abort();
+      await reader.cancel();
+      await ctx.waitForDrains();
+      return { records: ctx.records };
+    });
+    const elapsed = Date.now() - started;
+    expect(records[0].drainTimedOut).toBe(true);
+    expect(elapsed).toBeLessThan(1500);
+    if (streamTimer) clearInterval(streamTimer);
+
+    // 2. User cancel aborts immediately without waiting for 10s drainGraceMs
+    const userCtrl = new AbortController();
+    const t0 = Date.now();
+    await withCleanStreamDrain({ userSignal: userCtrl.signal, drainGraceMs: 10_000 }, async (ctx) => {
+      const res = await fetch(`http://127.0.0.1:${mockInfinite.port}/v1/chat/completions`, {
+        method: "POST",
+        body: JSON.stringify({ messages: [{ role: "user", content: "hi" }] }),
+        signal: userCtrl.signal,
+      });
+      const reader = res.body.getReader();
+      await reader.read();
+      userCtrl.abort(new Error("user_cancel"));
+      await reader.cancel().catch(() => {});
+      await ctx.waitForDrains();
+    });
+    expect(Date.now() - t0).toBeLessThan(1500);
+    if (streamTimer) clearInterval(streamTimer);
+  });
+
+  test("probeProtocol drains tiny response cleanly to EOF without aborting upstream", async () => {
+    let probeStreamFinished = false;
+    let probeStreamCancelled = false;
+    const mockProbe = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch() {
+        const enc = new TextEncoder();
+        const stream = new ReadableStream({
+          async start(controller) {
+            controller.enqueue(enc.encode(`data: ${JSON.stringify({ choices: [{ delta: { content: "1" } }] })}\n\n`));
+            await new Promise((r) => setTimeout(r, 30));
+            controller.enqueue(enc.encode(`data: ${JSON.stringify({ choices: [], usage: { prompt_tokens: 8, completion_tokens: 1, total_tokens: 9 } })}\n\n`));
+            controller.enqueue(enc.encode("data: [DONE]\n\n"));
+            controller.close();
+            probeStreamFinished = true;
+          },
+          cancel() {
+            probeStreamCancelled = true;
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        });
+      },
+    });
+    activeServers.push(mockProbe);
+
+    const res = await probeProtocol({
+      sourceMode: "external",
+      baseUrl: `http://127.0.0.1:${mockProbe.port}/v1`,
+      apiKey: "sk-probe-test",
+      model: "deepseek-v4.1-flash",
+      serviceTier: "fast",
+    });
+    expect(res.detectedApi).toBe("chat_completions");
+    expect(probeStreamFinished).toBe(true);
+    expect(probeStreamCancelled).toBe(false);
+  });
+
+  test("extractUsageFromPayload normalizes all 4 API protocols", () => {
+    const oai = extractUsageFromPayload({
+      usage: { prompt_tokens: 50, completion_tokens: 200, total_tokens: 250, completion_tokens_details: { reasoning_tokens: 40 } },
+    });
+    expect(oai).toEqual({ inputTokens: 50, outputTokens: 200, reasoningTokens: 40, totalTokens: 250 });
+
+    const resp = extractUsageFromPayload({
+      response: { usage: { input_tokens: 60, output_tokens: 180, total_tokens: 240, output_tokens_details: { reasoning_tokens: 30 } } },
+    });
+    expect(resp).toEqual({ inputTokens: 60, outputTokens: 180, reasoningTokens: 30, totalTokens: 240 });
+
+    const anthStart = extractUsageFromPayload({
+      type: "message_start",
+      message: { usage: { input_tokens: 70, cache_read_input_tokens: 10, output_tokens: 1 } },
+    });
+    const anthEnd = extractUsageFromPayload({ type: "message_delta", usage: { output_tokens: 310 } }, anthStart);
+    expect(anthEnd).toEqual({ inputTokens: 80, outputTokens: 310, reasoningTokens: null, totalTokens: 390 });
+
+    const gem = extractUsageFromPayload({
+      usageMetadata: { promptTokenCount: 40, candidatesTokenCount: 280, thoughtsTokenCount: 60, totalTokenCount: 380 },
+    });
+    expect(gem).toEqual({ inputTokens: 40, outputTokens: 340, reasoningTokens: 60, totalTokens: 380 });
+
+    const cappedOai = JSON.parse(
+      applyOutputTokenCap(JSON.stringify({ model: "deepseek", messages: [{ role: "user", content: "hi" }] }), 2048),
+    );
+    expect(cappedOai.max_tokens).toBe(2048);
+    const keepExisting = JSON.parse(
+      applyOutputTokenCap(JSON.stringify({ model: "deepseek", messages: [], max_tokens: 512 }), 2048),
+    );
+    expect(keepExisting.max_tokens).toBe(512);
+    const cappedResp = JSON.parse(applyOutputTokenCap(JSON.stringify({ model: "gpt-5", input: [] }), 2048));
+    expect(cappedResp.max_output_tokens).toBe(2048);
+  });
+});
+
+describe("reference bank coverage, serviceTier, async DPAPI, scheduler & webhook alerts", () => {
+  test("reads models from data.bin and offline unified_bank.json and checks in-bank coverage", () => {
+    resetDetectorCache();
+    const dir = makeTempDir();
+    const bundle = {
+      built_at: "2026-12-15T00:00:00Z",
+      models: [
+        { id: "deepseek-v4.1-flash", display_name: "DeepSeek V4.1 Flash", family: "deepseek", family_name: "DeepSeek" },
+        { id: "claude-opus-4-6", display_name: "Claude Opus 4.6", family: "claude", family_name: "Claude" },
+      ],
+    };
+
+    // 1. Write synthetic data.bin (4-byte uint32LE length + JSON + dummy detector bytes)
+    const jsonBytes = Buffer.from(JSON.stringify(bundle), "utf8");
+    const lenBuf = Buffer.alloc(4);
+    lenBuf.writeUInt32LE(jsonBytes.length, 0);
+    const dataBinPath = join(dir, "data.bin");
+    writeFileSync(dataBinPath, Buffer.concat([lenBuf, jsonBytes, Buffer.from([1, 2, 3, 4])]));
+
+    const fromBin = readBankModelsFromDataBin(dataBinPath);
+    expect(fromBin.builtAt).toBe("2026-12-15T00:00:00Z");
+    expect(fromBin.models.length).toBe(2);
+
+    // 2. Write synthetic offlineDir
+    writeFileSync(join(dir, "unified_bank.json"), JSON.stringify(bundle));
+    writeFileSync(join(dir, "shared_detector.bin"), "bin");
+    const fromDir = readBankModelsFromOfflineDir(dir);
+    expect(fromDir.models.length).toBe(2);
+
+    const hit = checkModelInBank("global:deepseek-v4.1-flash-sg", "", { cachePath: dataBinPath, reload: true });
+    expect(hit.loaded).toBe(true);
+    expect(hit.inBank).toBe(true);
+    expect(hit.matched.model).toBe("deepseek-v4.1-flash");
+
+    const miss = checkModelInBank("custom-local-llama-9b", "", { cachePath: dataBinPath });
+    expect(miss.loaded).toBe(true);
+    expect(miss.inBank).toBe(false);
+    resetDetectorCache();
+  });
+
+  test("validates serviceTier passthrough and rejects unsupported tier", () => {
+    const ok = validateDetectInput({
+      sourceMode: "magpie",
+      magpieModelId: "openai/gpt-5",
+      serviceTier: "fast",
+    });
+    expect(ok.serviceTier).toBe("fast");
+
+    const omitted = validateDetectInput({
+      sourceMode: "magpie",
+      magpieModelId: "openai/gpt-5",
+      serviceTier: "default",
+    });
+    expect(omitted.serviceTier).toBeUndefined();
+
+    expect(() =>
+      validateDetectInput({
+        sourceMode: "magpie",
+        magpieModelId: "openai/gpt-5",
+        serviceTier: "turbo-invalid",
+      }),
+    ).toThrow(/serviceTier/i);
+  });
+
+  test("async Windows DPAPI encrypt/decrypt works without blocking and stripSecrets strips webhookUrl", async () => {
+    const cleaned = stripSecrets({
+      ok: true,
+      webhookUrl: "https://open.feishu.cn/open-apis/bot/v2/hook/secret-123",
+      nested: { webhook_url: "https://hooks.slack.com/services/T/B/X", safe: 1 },
+    });
+    expect(cleaned.webhookUrl).toBeUndefined();
+    expect(cleaned.nested.webhook_url).toBeUndefined();
+    expect(cleaned.nested.safe).toBe(1);
+
+    if (!isDpapiSupported()) return;
+    const secret = "sk-async-dpapi-test-key";
+    const cipher = await protectSecretDpapiAsync(secret);
+    expect(cipher).not.toContain(secret);
+    expect(await unprotectSecretDpapiAsync(cipher)).toBe(secret);
+  });
+
+  test("scheduler passes per-target parallel/timeout/serviceTier and auto-retries 1 failed sample", async () => {
+    const dir = makeTempDir();
+    const store = createStore({ dataDir: dir });
+    const target = store.upsertTarget({
+      alias: "WorkBuddy DeepSeek",
+      sourceMode: "magpie",
+      providerId: "workbuddy",
+      providerName: "WorkBuddy AI",
+      magpieModelId: "workbuddy/deepseek-v4-flash",
+      model: "deepseek-v4-flash",
+      api: "chat_completions",
+      serviceTier: "fast",
+      parallel: 1,
+      timeout: 45,
+      intervalHours: 12,
+      enabled: true,
+      auth: { type: "magpie" },
+    });
+
+    const seenConfigs = [];
+    const retriedSlots = [];
+    const jobs = createJobManager({ store, notifyImpl: () => ({ sent: false }) });
+    const scheduler = createScheduler({
+      store,
+      jobs,
+      jitterRangeMs: [0, 0],
+      runDetectionImpl: async (cfg) => {
+        seenConfigs.push(cfg);
+        const s0 = { index: 0, state: "complete", count: 300, expected_count: 300, parsedText: "1, 2, 3" };
+        const s1 = { index: 1, state: "failed", count: 0, expected_count: 300, error: "HTTP 429", parsedText: null };
+        const s2 = { index: 2, state: "complete", count: 300, expected_count: 300, parsedText: "4, 5, 6" };
+        const partial = makeAnalysis({ decision: "partial", probability: null, used_outputs: 2 });
+        return {
+          sourceMode: "magpie",
+          baseUrl: "http://127.0.0.1:3425/v1",
+          claimedModel: cfg.claimedModel,
+          api: cfg.api,
+          effort: "",
+          serviceTier: cfg.serviceTier,
+          durationMs: 200,
+          samples: [s0, s1, s2],
+          analysis: { ...partial, topResults: partial.results },
+          verdict: evaluateVerdict(cfg.claimedModel, partial, [s0, s1, s2]),
+          error: null,
+        };
+      },
+      runSingleSampleImpl: async (_cfg, opts) => {
+        retriedSlots.push(opts.index);
+        return {
+          sample: { index: opts.index, state: "complete", count: 300, expected_count: 300, parsedText: "7, 8, 9" },
+          durationMs: 90,
+          error: null,
+        };
+      },
+      scoreSamplesImpl: async (cfg, samples) => {
+        const full = makeAnalysis({ decision: "scored", probability: 0.96, used_outputs: 3 });
+        return {
+          sourceMode: "magpie",
+          baseUrl: "http://127.0.0.1:3425/v1",
+          claimedModel: cfg.claimedModel,
+          api: cfg.api,
+          effort: "",
+          serviceTier: cfg.serviceTier,
+          durationMs: 310,
+          samples,
+          analysis: { ...full, topResults: full.results },
+          verdict: evaluateVerdict(cfg.claimedModel, full, samples),
+          error: null,
+        };
+      },
+    });
+
+    await scheduler.runBatch([target], "manual_target");
+    expect(seenConfigs.length).toBe(1);
+    expect(seenConfigs[0].parallel).toBe(1);
+    expect(seenConfigs[0].timeout).toBe(45);
+    expect(seenConfigs[0].serviceTier).toBe("fast");
+    expect(retriedSlots).toEqual([1]);
+
+    const hist = store.listHistory();
+    expect(hist.total).toBe(1);
+    expect(hist.items[0].verdict.code).toBe("match");
+    expect(hist.items[0].serviceTier).toBe("fast");
+    jobs.stopAll();
+    scheduler.stop();
+  });
+
+  test("cross-platform alert builders, webhook formatting, cooldown dedup, and error alerts work", async () => {
+    const macArgs = buildMacOsNotificationArgs({ title: '测试 "引号"', body: "降级告警" });
+    expect(macArgs.includes("--")).toBe(true);
+    expect(macArgs[macArgs.length - 2]).toBe('测试 "引号"');
+
+    const linuxArgs = buildLinuxNotificationArgs({ title: "模型指纹检测", body: "疑似替换", iconPath: "" });
+    expect(linuxArgs[0]).toBe("-a");
+    expect(linuxArgs[linuxArgs.length - 1]).toBe("疑似替换");
+
+    expect(validateWebhookUrl("https://open.feishu.cn/open-apis/bot/v2/hook/abc")).toContain("feishu.cn");
+    expect(() => validateWebhookUrl("ftp://bad.example.com")).toThrow();
+    expect(() => validateWebhookUrl("https://user:pass@example.com/hook")).toThrow();
+
+    expect(buildWebhookPayload("https://open.feishu.cn/open-apis/bot/v2/hook/x", { title: "T", body: "B" }).msg_type).toBe("text");
+    expect(buildWebhookPayload("https://oapi.dingtalk.com/robot/send?access_token=x", { title: "T", body: "B" }).msgtype).toBe("text");
+    expect(buildWebhookPayload("https://discord.com/api/webhooks/1/2", { title: "T", body: "B" }).content).toContain("T");
+    expect(buildWebhookPayload("https://hooks.slack.com/services/1/2/3", { title: "T", body: "B" }).text).toContain("T");
+
+    // Cooldown dedup + error alert
+    const dedupState = {};
+    const sentDesktop = [];
+    const sentHooks = [];
+    const anomalyRec = {
+      targetId: "tgt-1",
+      providerName: "TestProv",
+      claimedModel: "deepseek-v4-pro",
+      verdict: { code: "mismatch", topModel: "gpt-4o-mini", topModelName: "GPT-4o mini", probability: 0.91 },
+    };
+    const r1 = notifyIfAnomaly(anomalyRec, {
+      toastEnabled: true,
+      webhookEnabled: true,
+      webhookUrl: "https://example.com/hook",
+      dedupEnabled: true,
+      alertCooldownMinutes: 60,
+      alertDedup: dedupState,
+      nowMs: 1_000_000,
+      onAlertSent: (k, info) => {
+        dedupState[k] = info;
+      },
+      notifyImpl: (p) => {
+        sentDesktop.push(p);
+        return { sent: true };
+      },
+      webhookImpl: async (p) => {
+        sentHooks.push(p);
+        return { sent: true };
+      },
+    });
+    expect(r1.notified).toBe(true);
+    expect(r1.webhookSent).toBe(true);
+    expect(r1.suppressed).toBe(false);
+
+    // Same anomaly 5 minutes later -> suppressed
+    const r2 = notifyIfAnomaly(anomalyRec, {
+      toastEnabled: true,
+      webhookEnabled: true,
+      webhookUrl: "https://example.com/hook",
+      dedupEnabled: true,
+      alertCooldownMinutes: 60,
+      alertDedup: dedupState,
+      nowMs: 1_000_000 + 5 * 60_000,
+      notifyImpl: (p) => {
+        sentDesktop.push(p);
+        return { sent: true };
+      },
+      webhookImpl: async (p) => {
+        sentHooks.push(p);
+        return { sent: true };
+      },
+    });
+    expect(r2.suppressed).toBe(true);
+    expect(sentDesktop.length).toBe(1);
+    expect(sentHooks.length).toBe(1);
+
+    // Channel error alert when notifyOnError is enabled
+    const errRes = notifyIfAnomaly(
+      { targetId: "tgt-2", claimedModel: "gpt-5", verdict: { code: "error" }, error: "HTTP 502 Bad Gateway" },
+      {
+        toastEnabled: true,
+        notifyOnError: true,
+        notifyImpl: (p) => {
+          sentDesktop.push(p);
+          return { sent: true };
+        },
+      },
+    );
+    expect(errRes.anomaly).toBe(true);
+    expect(errRes.notified).toBe(true);
+    expect(sentDesktop[1].body).toContain("HTTP 502");
+
+    // Live webhook POST test against mock server + /api/notify/test-webhook
+    let receivedWebhookBody = null;
+    const hookSrv = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(req) {
+        receivedWebhookBody = await req.json();
+        return Response.json({ ok: true });
+      },
+    });
+    activeServers.push(hookSrv);
+
+    const hookResult = await sendWebhookNotification({
+      url: `http://127.0.0.1:${hookSrv.port}/webhook`,
+      title: "Test Alert",
+      body: "Hello Webhook",
+    });
+    expect(hookResult.sent).toBe(true);
+    expect(receivedWebhookBody.event).toBe("magpie_fingerprint_alert");
+    expect(receivedWebhookBody.title).toBe("Test Alert");
+
+    // Verify /api/notify/test-webhook and /api/bank/models endpoints
+    const dir = makeTempDir();
+    const store = createStore({ dataDir: dir });
+    const jobs = createJobManager({ store, notifyImpl: () => ({ sent: false }) });
+    const scheduler = createScheduler({ store, jobs });
+    const server = createLoopbackServer({ port: 0, store, jobs, scheduler });
+    server.start();
+    activeServers.push(server);
+
+    const base = `http://127.0.0.1:${server.port}`;
+    const testHookRes = await localFetch(`${base}/api/notify/test-webhook`, {
+      method: "POST",
+      headers: { [TOKEN_HEADER]: server.token, "content-type": "application/json" },
+      body: JSON.stringify({ webhookUrl: `http://127.0.0.1:${hookSrv.port}/webhook` }),
+    });
+    expect(testHookRes.status).toBe(200);
+    const bankModelsRes = await localFetch(`${base}/api/bank/models`, {
+      headers: { [TOKEN_HEADER]: server.token },
+    });
+    expect(bankModelsRes.status).toBe(200);
+    const bankModelsJson = await bankModelsRes.json();
+    expect(bankModelsJson.ok).toBe(true);
+    expect(Array.isArray(bankModelsJson.models)).toBe(true);
+    jobs.stopAll();
+    scheduler.stop();
   });
 });

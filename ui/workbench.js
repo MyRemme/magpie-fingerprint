@@ -68,6 +68,7 @@
   let currentManualJob = null;
   let currentAutoJob = null;
   let cachedTargets = [];
+  let bankModels = [];
   let dpapiSupported = true;
   let healthState = null;
   let lastExportText = "";
@@ -92,9 +93,23 @@
       claimedModel: "声称模型名",
       protocol: "调用协议",
       autoProbe: "探测",
-      advancedOptions: "高级选项（协议覆盖、精确 Effort、超时）",
+      advancedOptions: "高级选项（协议覆盖、精确 Effort、服务档位、超时）",
       effort: "精确 Effort 覆盖",
+      serviceTier: "服务档位 (Service Tier)",
       timeoutSec: "首字节超时（秒）",
+      targetParallel: "样本并发数",
+      autoRetryLabel: "失败样本自动补测 1 次",
+      bankInSet: "参考库已收录",
+      bankOutOfSet: "库外模型（仅相近参考）",
+      notifyOnErrorLabel: "渠道报错（HTTP 错误/超时/断连）时也发送告警",
+      alertCooldownLabel: "定时巡检相同异常冷却（分钟，0 为不去重）",
+      webhookSectionTitle: "Webhook 告警推送",
+      testWebhook: "测试 Webhook",
+      webhookEnabledLabel: "启用 Webhook 推送（自动兼容飞书 / 钉钉 / 企业微信 / Discord / Slack / 通用 JSON）",
+      webhookUrlLabel: "Webhook URL",
+      webhookSending: "正在发送测试 Webhook…",
+      webhookSent: "测试 Webhook 推送成功。",
+      webhookFailed: "Webhook 推送失败，请检查地址与网络。",
       startDetect: "开始检测",
       startingDetect: "正在启动…",
       detectingBtn: "检测中…",
@@ -128,14 +143,14 @@
       exportJson: "导出 JSON",
       clearHistory: "清空",
       prefsTitle: "参考库与告警设置",
-      prefsSub: "配置 Dubias 参考库更新策略、本地离线兜底目录与 Windows 桌面通知。",
+      prefsSub: "配置 Dubias 参考库更新策略、本地离线兜底目录、跨平台桌面通知与 Webhook 推送。",
       bankSectionTitle: "Dubias 指纹参考库",
       refreshBankNow: "立即联网更新",
       checkOnlineLabel: "检测前优先联网检查最新参考库（断网自动回退本地缓存/离线目录）",
       offlineDirLabel: "本地离线目录（可选，需含 unified_bank.json 与 shared_detector.bin）",
       notifySectionTitle: "异常桌面告警",
       testToast: "测试桌面通知",
-      toastEnabledLabel: "检出疑似降级、跨家族替换或非模型输出时发送 Windows 桌面通知（Toast）",
+      toastEnabledLabel: "检出疑似降级、跨家族替换或非模型输出时发送系统桌面通知（Windows / macOS / Linux）",
       prefsFootNote: "在线失败时会自动无感回退本地缓存，不阻断检测。",
       metaVersion: "版本",
       metaLicense: "许可证",
@@ -236,9 +251,23 @@
       claimedModel: "Claimed Model",
       protocol: "Protocol",
       autoProbe: "Probe",
-      advancedOptions: "Advanced (protocol override, exact effort, timeout)",
+      advancedOptions: "Advanced (protocol, effort, service tier, timeout)",
       effort: "Exact Effort Override",
+      serviceTier: "Service Tier",
       timeoutSec: "First-byte Timeout (s)",
+      targetParallel: "Sample Concurrency",
+      autoRetryLabel: "Auto-retry failed sample once",
+      bankInSet: "In Reference Bank",
+      bankOutOfSet: "Out-of-Set (closest ref only)",
+      notifyOnErrorLabel: "Also alert on channel errors (HTTP error / timeout)",
+      alertCooldownLabel: "Scheduled alert dedup cooldown (min, 0 = off)",
+      webhookSectionTitle: "Webhook Alerts",
+      testWebhook: "Test Webhook",
+      webhookEnabledLabel: "Enable Webhook push (Feishu / DingTalk / WeCom / Discord / Slack / JSON)",
+      webhookUrlLabel: "Webhook URL",
+      webhookSending: "Sending test Webhook…",
+      webhookSent: "Test Webhook delivered.",
+      webhookFailed: "Webhook delivery failed. Check URL and network.",
       startDetect: "Start Detection",
       startingDetect: "Starting…",
       detectingBtn: "Detecting…",
@@ -272,14 +301,14 @@
       exportJson: "Export JSON",
       clearHistory: "Clear",
       prefsTitle: "Reference Bank & Alert Settings",
-      prefsSub: "Configure online-first bank updates, offline fallback directory, and Windows Toast alerts.",
+      prefsSub: "Configure online-first bank updates, offline fallback, desktop notifications, and Webhook push.",
       bankSectionTitle: "Dubias Reference Bank",
       refreshBankNow: "Check Online Now",
       checkOnlineLabel: "Check upstream latest bank before detection (auto-fallback offline)",
       offlineDirLabel: "Local offline directory (unified_bank.json + shared_detector.bin)",
       notifySectionTitle: "Desktop Anomaly Alerts",
-      testToast: "Test Toast",
-      toastEnabledLabel: "Send Windows desktop Toast when downgrade or substitution is detected",
+      testToast: "Test Notification",
+      toastEnabledLabel: "Send system desktop notification (Windows / macOS / Linux) on suspected downgrade or substitution",
       prefsFootNote: "Offline fallback keeps detection working seamlessly without network.",
       metaVersion: "Version",
       metaLicense: "License",
@@ -386,6 +415,98 @@
       return new Date(iso).toLocaleString();
     } catch {
       return iso;
+    }
+  }
+
+  function normalizeModelNameClient(raw) {
+    if (typeof raw !== "string") return "";
+    let s = raw.trim().toLowerCase();
+    if (!s) return "";
+    const slashIdx = s.lastIndexOf("/");
+    if (slashIdx >= 0 && slashIdx < s.length - 1) s = s.slice(slashIdx + 1);
+    s = s.replace(/^(?:global|us|eu|ap|cn|sg):/i, "");
+    s = s.replace(/:[a-z0-9._-]+$/i, "");
+    s = s.replace(/\([^)]*\)/g, "");
+    s = s.replace(/[._\s]+/g, "-").replace(/-+/g, "-").replace(/^-|-$/g, "");
+    return s;
+  }
+
+  function stripSuffixClient(norm) {
+    return norm
+      .replace(/-(?:20\d{2}-?\d{2}-?\d{2})$/, "")
+      .replace(/-(?:\d{4})$/, "")
+      .replace(/-(?:sg|us|eu|cn|global|latest|basic)$/, "");
+  }
+
+  function modelsMatchClient(a, b) {
+    const na = normalizeModelNameClient(a);
+    const nb = normalizeModelNameClient(b);
+    if (!na || !nb) return false;
+    if (na === nb) return true;
+    return stripSuffixClient(na) === stripSuffixClient(nb);
+  }
+
+  function matchModelInBankClient(claimedModel, claimedDisplayName = "") {
+    if (!bankModels.length) return { loaded: false, matched: null };
+    const candidates = [claimedModel, claimedDisplayName].filter(Boolean);
+    for (const cand of candidates) {
+      for (const item of bankModels) {
+        if (modelsMatchClient(cand, item.model) || modelsMatchClient(cand, item.display_name)) {
+          return { loaded: true, matched: item };
+        }
+      }
+    }
+    return { loaded: true, matched: null };
+  }
+
+  function renderBankCoverageBadgeHtml(claimedModel, claimedDisplayName = "") {
+    if (!claimedModel && !claimedDisplayName) return "";
+    const check = matchModelInBankClient(claimedModel, claimedDisplayName);
+    if (!check.loaded) return "";
+    if (check.matched) {
+      const label = check.matched.display_name || check.matched.model;
+      return `<span class="tag ok" title="${escapeHtml(`${t("bankInSet")}: ${label}`)}">${escapeHtml(t("bankInSet"))}</span>`;
+    }
+    return `<span class="tag warn" title="${escapeHtml(t("bankOutOfSet"))}">${escapeHtml(t("bankOutOfSet"))}</span>`;
+  }
+
+  function fmtUsageSummary(usage, tps = null) {
+    const parts = [];
+    if (usage && typeof usage === "object") {
+      if (typeof usage.inputTokens === "number" || typeof usage.outputTokens === "number") {
+        const inStr = typeof usage.inputTokens === "number" ? usage.inputTokens : "—";
+        const outStr = typeof usage.outputTokens === "number" ? usage.outputTokens : "—";
+        parts.push(`↑ ${inStr} · ↓ ${outStr} tok`);
+      } else if (typeof usage.totalTokens === "number") {
+        parts.push(`${usage.totalTokens} tok`);
+      }
+    }
+    const speed = typeof tps === "number" ? tps : typeof usage?.tokensPerSecond === "number" ? usage.tokensPerSecond : null;
+    if (typeof speed === "number" && Number.isFinite(speed) && speed > 0) {
+      parts.push(`${speed.toFixed(1)} tok/s`);
+    }
+    return parts.join(" · ");
+  }
+
+  function renderExternalBankBadge() {
+    const box = $("e-bank-badge");
+    if (!box) return;
+    const modelVal = ($("e-model")?.value || "").trim();
+    const html = modelVal ? renderBankCoverageBadgeHtml(modelVal, "") : "";
+    box.innerHTML = html;
+    box.hidden = !html;
+  }
+
+  async function loadBankModels(reload = false) {
+    try {
+      const data = await apiFetch(`/api/bank/models${reload ? "?reload=1" : ""}`);
+      if (Array.isArray(data?.models)) {
+        bankModels = data.models;
+        renderTrigger();
+        renderExternalBankBadge();
+      }
+    } catch {
+      // non-fatal
     }
   }
 
@@ -970,11 +1091,24 @@
       levels.map((lv) => `<option value="${escapeHtml(lv)}">${escapeHtml(lv)}</option>`).join("");
     if (levels.includes(prevOverride)) effSel.value = prevOverride;
 
+    const tierSel = $("a-service-tier");
+    if (tierSel) {
+      const tiers = model.serviceTiers?.length ? model.serviceTiers : ["flex", "fast", "ultrafast"];
+      const prevTier = tierSel.value;
+      tierSel.innerHTML =
+        `<option value="">${lang === "zh" ? "默认不传" : "Default (omit)"}</option>` +
+        tiers.map((lv) => `<option value="${escapeHtml(lv)}">${escapeHtml(lv)}</option>`).join("");
+      if (tiers.includes(prevTier)) tierSel.value = prevTier;
+    }
+
     const eps = model.nativeEndpoints?.length ? model.nativeEndpoints.join(" · ") : "/v1/chat/completions";
+    const bankBadge = renderBankCoverageBadgeHtml(model.rawModel, model.displayName);
     meta.innerHTML = `
+      ${bankBadge}
       <span>ID: <code>${escapeHtml(model.id)}</code></span>
       <span>${lang === "zh" ? "原生端点" : "Native"}: <code>${escapeHtml(eps)}</code></span>
       ${model.reasoning ? `<span>${lang === "zh" ? "推理档位" : "Reasoning"}: <code>${escapeHtml(levels.join("/"))}</code></span>` : ""}
+      ${model.serviceTiers?.length ? `<span>Tier: <code>${escapeHtml(model.serviceTiers.join("/"))}</code></span>` : ""}
     `;
     syncQuickThinkingControl();
   }
@@ -1130,6 +1264,8 @@
 
   $("btn-refresh-providers").addEventListener("click", loadMagpieCatalog);
 
+  $("e-model")?.addEventListener("input", renderExternalBankBadge);
+
   // --- Probe & Detect ---
   $("btn-probe").addEventListener("click", async () => {
     const msg = $("probe-msg");
@@ -1145,6 +1281,7 @@
           apiKey: $("e-apikey").value,
           model: $("e-model").value,
           effort: resolveEffectiveEffort(null),
+          serviceTier: $("a-service-tier")?.value || "",
         },
       });
       if (data.detectedApi) {
@@ -1187,6 +1324,8 @@
         claimedDisplayName: model.displayName,
         api: $("a-api").value,
         effort: resolveEffectiveEffort(model),
+        serviceTier: $("a-service-tier")?.value || "",
+        modelReasoning: Boolean(model.reasoning),
         count: quickCount,
         timeout: Number($("a-timeout").value || 120),
       };
@@ -1198,6 +1337,7 @@
         model: $("e-model").value,
         api: $("e-api").value,
         effort: resolveEffectiveEffort(null),
+        serviceTier: $("a-service-tier")?.value || "",
         count: quickCount,
         timeout: Number($("a-timeout").value || 120),
       };
@@ -1279,6 +1419,8 @@
             alias: `${provider.name} · ${model.displayName}`,
             api: $("a-api").value,
             effort: resolveEffectiveEffort(model) || "",
+            serviceTier: $("a-service-tier")?.value || "",
+            timeout: Number($("a-timeout").value || 120),
             intervalHours: 12,
             enabled: true,
           },
@@ -1293,6 +1435,8 @@
       $("t-model").value = $("e-model").value;
       $("t-api").value = $("e-api").value;
       $("t-effort").value = $("a-effort").value;
+      if ($("t-service-tier")) $("t-service-tier").value = $("a-service-tier")?.value || "";
+      if ($("t-timeout")) $("t-timeout").value = $("a-timeout").value || "120";
     }
   });
 
@@ -1340,6 +1484,7 @@
           allowRetry && isInterrupted
             ? `<button type="button" class="secondary tile-retry-btn" data-retry-sample="${idx}">${escapeHtml(t("retrySample"))}</button>`
             : "";
+        const usageStr = fmtUsageSummary(s.usage, s.tokens_per_second);
         return `
           <div class="tile">
             <div class="tile-top">
@@ -1354,6 +1499,7 @@
             <div class="num">${s.count || 0} / ${s.expected_count || "—"}${
               s.first_byte_ms != null ? ` · ${Math.round(s.first_byte_ms)}ms` : ""
             }</div>
+            ${usageStr ? `<div class="num">${escapeHtml(usageStr)}</div>` : ""}
             ${s.response_model ? `<div class="num">resp: ${escapeHtml(s.response_model)}</div>` : ""}
             ${s.error ? `<div class="muted-note" style="color:var(--red)">${escapeHtml(s.error)}</div>` : ""}
           </div>
@@ -1453,6 +1599,7 @@
     $("result-section").hidden = false;
     const v = res.verdict || { code: "error", severity: "error" };
     const topLabel = v.topModelName || v.topModel || "—";
+    const roundUsageStr = fmtUsageSummary(res.usage);
     $("verdict-card").className = `verdict-card ${v.severity || ""}`;
     $("verdict-card").innerHTML = `
       <div class="verdict-row">
@@ -1464,7 +1611,9 @@
         <span>${lang === "zh" ? "声称" : "Claimed"}: <code>${escapeHtml(res.claimedDisplayName || res.claimedModel)}</code></span>
         <span>Top-1: <code>${escapeHtml(topLabel)}</code></span>
         <span>Decision: <code>${escapeHtml(res.analysis?.decision || "none")}</code></span>
+        ${res.serviceTier ? `<span>Tier: <code>${escapeHtml(res.serviceTier)}</code></span>` : ""}
         <span>${(res.durationMs / 1000).toFixed(1)}s</span>
+        ${roundUsageStr ? `<span><code>${escapeHtml(roundUsageStr)}</code></span>` : ""}
       </div>
       ${res.error ? `<div class="muted-note" style="margin-top:6px;color:var(--red)">${escapeHtml(res.error)}</div>` : ""}
     `;
@@ -1493,17 +1642,18 @@
 
     // Render multilingual challenges & parsed number sequences
     $("challenges-box").innerHTML = (res.samples || [])
-      .map(
-        (s, idx) => `
+      .map((s, idx) => {
+        const uStr = fmtUsageSummary(s.usage, s.tokens_per_second);
+        return `
       <div class="challenge-card">
         <div class="challenge-head">
-          <strong>#${idx + 1} · ${s.count}/${s.expected_count || "—"} ${s.first_byte_ms != null ? `· TTFB ${Math.round(s.first_byte_ms)}ms` : ""}</strong>
+          <strong>#${idx + 1} · ${s.count}/${s.expected_count || "—"} ${s.first_byte_ms != null ? `· TTFB ${Math.round(s.first_byte_ms)}ms` : ""}${uStr ? ` · ${escapeHtml(uStr)}` : ""}</strong>
           <span class="tile-badges">${langBadgeHtml(s.language)}<span class="tag">${escapeHtml(sampleStateLabel(s.state))}</span></span>
         </div>
         ${s.challengePrompt ? `<p class="challenge-prompt">${escapeHtml(s.challengePrompt)}</p>` : ""}
         <pre class="challenge-nums">${escapeHtml(s.parsedText || s.error || "—")}</pre>
-      </div>`,
-      )
+      </div>`;
+      })
       .join("");
 
     $("diag-pre").textContent = JSON.stringify(
@@ -1528,6 +1678,7 @@
     if (!res) return;
     const v = res.verdict || {};
     const langs = (res.samples || []).map((s) => s.language).filter(Boolean).join("/");
+    const usageLine = fmtUsageSummary(res.usage);
     const lines = [
       `[Magpie Model Fingerprint] ${new Date().toISOString()}`,
       res.providerName ? `Provider: ${res.providerName} (${res.magpieModelId})` : `Endpoint: ${res.baseUrl} (${res.api})`,
@@ -1535,6 +1686,7 @@
       `Top-1: ${v.topModelName || v.topModel || "N/A"} (${fmtPct(v.probability)})`,
       `Verdict: ${v.code} (${v.reason || ""})`,
       langs ? `Languages: ${langs}` : "",
+      usageLine ? `Usage: ${usageLine}` : "",
       `Bank: ${res.builtAt || "cached"} (${res.bankSource || "cache"})`,
       `Disclaimer: Closed-set ranking within Dubias reference bank, not identity proof.`,
     ]
@@ -1572,6 +1724,10 @@
       $("p-check-online").checked = healthState.checkBankBeforeDetect !== false;
       $("p-offline-dir").value = healthState.offlineBankDir || "";
       $("p-toast-enabled").checked = healthState.toastEnabled !== false;
+      if ($("p-notify-error")) $("p-notify-error").checked = Boolean(healthState.notifyOnError);
+      if ($("p-cooldown-mins")) $("p-cooldown-mins").value = String(healthState.alertCooldownMinutes ?? 60);
+      if ($("p-webhook-enabled")) $("p-webhook-enabled").checked = Boolean(healthState.webhookEnabled);
+      if ($("p-webhook-url")) $("p-webhook-url").value = healthState.webhookUrl || "";
       renderPrefsBankInfo(healthState.detector);
       updateBankStatusPill(healthState.detector);
     } catch (err) {
@@ -1598,6 +1754,7 @@
       });
       renderPrefsBankInfo(data.detector);
       updateBankStatusPill(data.detector);
+      loadBankModels(true);
       $("prefs-msg").textContent = `${t("bankRefreshed")}${data.detector?.builtAt?.slice(0, 10) || "OK"} (${data.detector?.sourceKind})`;
       $("prefs-msg").className = "inline-msg";
       $("prefs-msg").hidden = false;
@@ -1634,6 +1791,33 @@
     }
   });
 
+  $("btn-test-webhook")?.addEventListener("click", async () => {
+    const btn = $("btn-test-webhook");
+    const msg = $("prefs-msg");
+    btn.disabled = true;
+    msg.textContent = t("webhookSending");
+    msg.className = "inline-msg";
+    msg.hidden = false;
+    try {
+      const data = await apiFetch("/api/notify/test-webhook", {
+        method: "POST",
+        body: { webhookUrl: $("p-webhook-url")?.value.trim() || "" },
+      });
+      if (!data?.ok) {
+        throw new Error(data?.error || data?.result?.reason || t("webhookFailed"));
+      }
+      msg.textContent = t("webhookSent");
+      msg.className = "inline-msg";
+      msg.hidden = false;
+    } catch (err) {
+      msg.textContent = err?.message || t("webhookFailed");
+      msg.className = "inline-msg danger";
+      msg.hidden = false;
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
   $("btn-save-prefs").addEventListener("click", async () => {
     $("prefs-msg").hidden = true;
     try {
@@ -1643,9 +1827,14 @@
           checkBankBeforeDetect: $("p-check-online").checked,
           offlineBankDir: $("p-offline-dir").value.trim(),
           toastEnabled: $("p-toast-enabled").checked,
+          notifyOnError: Boolean($("p-notify-error")?.checked),
+          alertCooldownMinutes: Number($("p-cooldown-mins")?.value ?? 60),
+          webhookEnabled: Boolean($("p-webhook-enabled")?.checked),
+          webhookUrl: $("p-webhook-url")?.value.trim() || "",
         },
       });
       $("prefs-dialog").close();
+      loadBankModels(true);
       showMsg(t("savedPrefs"));
     } catch (err) {
       $("prefs-msg").textContent = err.message;
@@ -1661,6 +1850,7 @@
       $("sch-enabled").checked = Boolean(sch.schedulerEnabled);
       $("sch-interval").value = String(sch.defaultIntervalHours || 12);
       $("sch-min-prob").value = String(sch.minProbability ?? 0.5);
+      if ($("sch-auto-retry")) $("sch-auto-retry").checked = sch.autoRetryFailedSample !== false;
       currentAutoJob = sch.autoJob;
       renderAutoJob(currentAutoJob);
       cachedTargets = tgt.targets || [];
@@ -1729,6 +1919,9 @@
             <div class="row-meta">
               <span><code>${escapeHtml(item.magpieModelId || item.model)}</code></span>
               <span>${item.intervalHours}h</span>
+              ${item.serviceTier ? `<span>tier:${escapeHtml(item.serviceTier)}</span>` : ""}
+              ${item.parallel && item.parallel < 3 ? `<span>×${item.parallel}</span>` : ""}
+              ${item.timeout && item.timeout !== 120 ? `<span>${item.timeout}s</span>` : ""}
               ${last ? `<span>${escapeHtml(fmtTime(last.lastRunAt))} · ${escapeHtml(last.lastVerdict || last.lastStatus || "")}</span>` : ""}
             </div>
           </div>
@@ -1769,6 +1962,7 @@
           schedulerEnabled: $("sch-enabled").checked,
           defaultIntervalHours: Number($("sch-interval").value),
           minProbability: Number($("sch-min-prob").value),
+          autoRetryFailedSample: Boolean($("sch-auto-retry")?.checked ?? true),
         },
       });
       showMsg(t("savedSchedule"));
@@ -1866,6 +2060,9 @@
     $("t-model").value = item?.model || "";
     $("t-api").value = item?.api || "chat_completions";
     $("t-effort").value = item?.effort || "";
+    if ($("t-service-tier")) $("t-service-tier").value = item?.serviceTier || "";
+    if ($("t-parallel")) $("t-parallel").value = String(item?.parallel || 3);
+    if ($("t-timeout")) $("t-timeout").value = String(item?.timeout || 120);
     $("t-interval").value = String(item?.intervalHours || 12);
     $("t-enabled").checked = item ? Boolean(item.enabled) : true;
     $("t-auth-type").value = item?.auth?.type === "dpapi" && dpapiSupported ? "dpapi" : "env";
@@ -1901,6 +2098,9 @@
         alias: $("t-alias").value.trim() || `${prov.name} · ${mod.displayName}`,
         api: $("t-api").value,
         effort: $("t-effort").value,
+        serviceTier: $("t-service-tier")?.value || "",
+        parallel: Number($("t-parallel")?.value || 3),
+        timeout: Number($("t-timeout")?.value || 120),
         intervalHours: Number($("t-interval").value),
         enabled: $("t-enabled").checked,
       };
@@ -1913,6 +2113,9 @@
         model: $("t-model").value,
         api: $("t-api").value,
         effort: $("t-effort").value,
+        serviceTier: $("t-service-tier")?.value || "",
+        parallel: Number($("t-parallel")?.value || 3),
+        timeout: Number($("t-timeout")?.value || 120),
         intervalHours: Number($("t-interval").value),
         enabled: $("t-enabled").checked,
         auth:
@@ -1966,6 +2169,7 @@
             ? `<span class="tag ok">${lang === "zh" ? "与上次一致" : "Unchanged"}</span>`
             : `<span class="tag warn">${lang === "zh" ? "较上次变化" : "Changed"}: ${escapeHtml(prev.predictionName || prev.verdictCode || "?")} → ${escapeHtml(rec.analysis?.prediction_name || v.code)}</span>`;
         const langs = (rec.samples || []).map((s) => s.language).filter(Boolean);
+        const histUsage = fmtUsageSummary(rec.usage);
         return `
           <div class="row-item">
             <div class="row-top">
@@ -1984,7 +2188,9 @@
               <span>Top-1: <code>${escapeHtml(rec.analysis?.prediction_name || rec.analysis?.prediction || "—")}</code> (${escapeHtml(fmtPct(rec.analysis?.probability))})</span>
               ${langs.length ? `<span>${langs.map((l) => t(`lang_${l}`)).join("/")}</span>` : ""}
               <span>${escapeHtml(rec.api)}</span>
+              ${rec.serviceTier ? `<span>tier:${escapeHtml(rec.serviceTier)}</span>` : ""}
               ${rec.durationMs ? `<span>${(rec.durationMs / 1000).toFixed(1)}s</span>` : ""}
+              ${histUsage ? `<span><code>${escapeHtml(histUsage)}</code></span>` : ""}
             </div>
             <details class="advanced" style="margin-top:4px">
               <summary><span>JSON</span><svg class="chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg></summary>
@@ -2104,7 +2310,10 @@
       eventName === "manual_cancelled"
     ) {
       renderManualJob(payload);
-      if (eventName === "manual_done") loadHistory();
+      if (eventName === "manual_done") {
+        loadHistory();
+        if (!bankModels.length) loadBankModels(true);
+      }
     } else if (eventName === "sample") {
       if (payload.source === "manual" && currentManualJob && currentManualJob.id === payload.jobId) {
         currentManualJob.samples[payload.index] = payload.sample;
@@ -2148,7 +2357,11 @@
       updateBankStatusPill(healthState.detector);
       renderPluginMeta(healthState);
 
-      const [, snap] = await Promise.all([loadMagpieCatalog(), apiFetch("/api/jobs/current")]);
+      const [, snap] = await Promise.all([
+        loadMagpieCatalog(),
+        apiFetch("/api/jobs/current"),
+        loadBankModels(),
+      ]);
       if (snap.manualJob) renderManualJob(snap.manualJob);
       if (snap.autoJob) renderAutoJob(snap.autoJob);
       connectSseLoop();
