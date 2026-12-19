@@ -499,6 +499,11 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
   color: var(--amber);
 }
 
+.magpie-chip.group-only {
+  background: color-mix(in srgb, var(--muted) 14%, var(--card));
+  color: var(--muted);
+}
+
 .star-btn {
   margin-left: auto;
   display: grid;

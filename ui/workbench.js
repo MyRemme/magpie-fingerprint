@@ -199,6 +199,7 @@
       lang_fr: "法文",
       viaMagpie: "经 magpie",
       viaGroup: "路由组",
+      viaGroupOnly: "仅路由组",
       noProviders: "未从 Magpie 网关读取到可用提供商，请确认 Magpie 正在运行或切换「外部接口」。",
       emptyFavs: "还没有星标收藏的模型。点击模型右侧 ☆ 即可收藏。",
       noMatchFilter: "没有匹配的提供商或模型。",
@@ -357,6 +358,7 @@
       lang_fr: "FR",
       viaMagpie: "via magpie",
       viaGroup: "Group",
+      viaGroupOnly: "Group-only",
       noProviders: "No Magpie providers loaded. Check gateway or switch to External API.",
       emptyFavs: "No starred models yet. Click ☆ beside any model to favorite it.",
       noMatchFilter: "No matching providers or models.",
@@ -1162,11 +1164,13 @@
         .map((m) => {
           const isFav = favorites.has(m.id);
           const isSelected = m.id === selectedModelId;
+          const chipClass = p.isGroup ? "group" : p.unlisted ? "group-only" : "";
+          const chipLabel = p.isGroup ? t("viaGroup") : p.unlisted ? t("viaGroupOnly") : t("viaMagpie");
           return `
             <div class="model-row" role="option" data-mid="${escapeHtml(m.id)}" aria-selected="${String(isSelected)}">
               <span class="icon-slot">${renderProviderIcon(p, m.rawModel)}</span>
               <span class="model-row-name">${escapeHtml(m.displayName)}</span>
-              <span class="magpie-chip ${p.isGroup ? "group" : ""}">${escapeHtml(p.isGroup ? t("viaGroup") : t("viaMagpie"))}</span>
+              <span class="magpie-chip ${chipClass}">${escapeHtml(chipLabel)}</span>
               ${isSelected ? `<span class="row-check" aria-hidden="true">✓</span>` : ""}
               <button type="button" class="star-btn" data-star="${escapeHtml(m.id)}" aria-pressed="${String(isFav)}" title="${isFav ? "取消收藏" : "收藏"}">
                 ${isFav ? ICON_STAR_FILLED : ICON_STAR}
@@ -1176,8 +1180,9 @@
         })
         .join("");
 
+      const groupHeading = p.unlisted ? `${p.name} · ${t("viaGroupOnly")}` : p.name;
       sections.push(
-        `<div class="popover-group-title">${escapeHtml(p.name)}</div>${rowsHtml}`,
+        `<div class="popover-group-title">${escapeHtml(groupHeading)}</div>${rowsHtml}`,
       );
     }
 
@@ -2006,7 +2011,10 @@
     const provSel = $("t-provider");
     const provs = catalog.providers || [];
     provSel.innerHTML = provs
-      .map((p) => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.name)} (${p.models.length})</option>`)
+      .map((p) => {
+        const suffix = p.unlisted ? ` · ${t("viaGroupOnly")}` : "";
+        return `<option value="${escapeHtml(p.id)}">${escapeHtml(p.name)}${escapeHtml(suffix)} (${p.models.length})</option>`;
+      })
       .join("");
     if (preferPid && provs.some((p) => p.id === preferPid)) {
       provSel.value = preferPid;

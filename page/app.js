@@ -28,7 +28,8 @@
       providersReady: "已读取 Magpie 提供商：",
       checkingService: "正在核验本地检测服务…",
       portInUseOther: "当前端口已被其他程序占用，请在下方更换端口并保存设置后重载插件。",
-      serviceNotRunning: "未检测到模型指纹检测服务（端口被占用或服务未启动），请更换端口或在 Magpie 插件页重新启用本插件。",
+      serviceNotRunning: "未检测到模型指纹检测服务（端口被占用或服务未启动），请稍候重试、更换端口或在 Magpie 插件页重新启用本插件。",
+      remoteUnsupported: "当前通过远程浏览器访问且 Magpie 未提供服务转发地址，请升级 Magpie 或通过 SSH 转发插件端口到本机。",
     },
     en: {
       title: "Model Fingerprint",
@@ -53,7 +54,8 @@
       providersReady: "Magpie providers read: ",
       checkingService: "Verifying local workbench service…",
       portInUseOther: "This port is occupied by another program. Pick a different port below, save, and reload the plugin.",
-      serviceNotRunning: "Workbench service did not answer on this port (port in use or service stopped). Pick another port below or toggle the plugin in Magpie.",
+      serviceNotRunning: "Workbench service did not answer on this port (port in use or service stopped). Retry in a moment, pick another port below, or toggle the plugin in Magpie.",
+      remoteUnsupported: "Upgrade Magpie for remote plugin service proxying, or forward the plugin port to this computer over SSH.",
     },
   };
 
@@ -95,31 +97,41 @@
     return String(raw || "").toLowerCase().startsWith("zh") ? "zh" : "en";
   }
 
+  function isLoopbackHost(host) {
+    const h = String(host || "")
+      .toLowerCase()
+      .replace(/^\[|\]$/g, "");
+    return !h || h === "localhost" || h.endsWith(".localhost") || h === "::1" || /^127\./.test(h);
+  }
+
+  function resolveProxyServiceUrl() {
+    const injected = window.magpie?.service;
+    if (typeof injected !== "string" || !injected.trim()) return "";
+    try {
+      const u = new URL(injected.trim(), location.href);
+      if (u.protocol !== "http:" && u.protocol !== "https:") return "";
+      // Legacy Wails desktop URL without proxy path has no TCP listener on custom ports.
+      if (
+        (u.hostname === "wails.localhost" || u.hostname.endsWith(".wails.localhost")) &&
+        !u.pathname.includes("_magpie/service")
+      ) {
+        return "";
+      }
+      if (!u.pathname.endsWith("/")) u.pathname += "/";
+      return u.href;
+    } catch {
+      return "";
+    }
+  }
+
   function serviceBaseUrl() {
+    const proxyUrl = resolveProxyServiceUrl();
+    if (proxyUrl) return proxyUrl.replace(/\/+$/, "");
     const savedPort = (() => {
       const p = Number(savedOptions?.port);
       return Number.isInteger(p) && p >= 1024 && p <= 65535 ? p : null;
     })();
     const fallbackPort = savedPort ?? DEFAULT_PORT;
-    const injected = window.magpie?.service;
-    if (typeof injected === "string" && /^https?:\/\//.test(injected)) {
-      try {
-        const u = new URL(injected);
-        // On Windows Wails, virtual host wails.localhost has no TCP listener on custom ports;
-        // always target real loopback 127.0.0.1 for the local Bun service.
-        if (u.hostname === "wails.localhost" || u.hostname.endsWith(".wails.localhost")) {
-          const port = savedPort ? String(savedPort) : u.port || String(fallbackPort);
-          return `http://127.0.0.1:${port}`;
-        }
-        if (savedPort && (u.hostname === "127.0.0.1" || u.hostname === "localhost")) {
-          u.port = String(savedPort);
-          return u.origin;
-        }
-        return injected.replace(/\/+$/, "");
-      } catch {
-        // fall through
-      }
-    }
     return `http://127.0.0.1:${fallbackPort}`;
   }
 
@@ -224,19 +236,40 @@
     }
   }
 
-  async function navigateToWorkbench() {
-    const base = serviceBaseUrl();
-    setStatus("checkingService", false);
-    const probe = await verifyPluginService(base);
-    if (probe.status === "other") {
-      setStatus("portInUseOther", true);
-      return;
-    }
-    if (probe.status === "unreachable") {
+  let navFallbackTimer = null;
+
+  function armNavigationFallback() {
+    if (navFallbackTimer) clearTimeout(navFallbackTimer);
+    navFallbackTimer = setTimeout(() => {
       setStatus("serviceNotRunning", true);
-      return;
+    }, 4500);
+  }
+
+  async function navigateToWorkbench() {
+    const proxyUrl = resolveProxyServiceUrl();
+    let target;
+    if (proxyUrl) {
+      // Navigate to the service root ("/") so Magpie's reverse proxy waits for the
+      // plugin host (pageHost) and serves its auto-retry splash while booting.
+      target = new URL(proxyUrl);
+    } else {
+      if (!isLoopbackHost(location.hostname)) {
+        setStatus("remoteUnsupported", true);
+        return;
+      }
+      const base = serviceBaseUrl();
+      setStatus("checkingService", false);
+      const probe = await verifyPluginService(base);
+      if (probe.status === "other") {
+        setStatus("portInUseOther", true);
+        return;
+      }
+      if (probe.status === "unreachable") {
+        setStatus("serviceNotRunning", true);
+        return;
+      }
+      target = new URL("/", base);
     }
-    const target = new URL(base + "/workbench");
     target.searchParams.set("lang", lang);
     target.searchParams.set("theme", dark ? "dark" : "light");
     target.hash = "ctx=" + encodeThemeHash();
@@ -253,6 +286,7 @@
     } catch {
       // ignore window.name quota errors
     }
+    armNavigationFallback();
     location.assign(target.href);
   }
 

@@ -19,6 +19,7 @@ import {
 } from "../lib/detect.mjs";
 import { createJobManager } from "../lib/jobs.mjs";
 import {
+  fetchMagpieCatalog,
   parseMagpieCatalog,
   pickRecommendedApi,
   resolveProviderIcon,
@@ -48,7 +49,7 @@ import {
   unprotectSecretDpapiAsync,
   validateBaseUrl,
 } from "../lib/secrets.mjs";
-import { createLoopbackServer, TOKEN_HEADER } from "../lib/server.mjs";
+import { createLoopbackServer, PLUGIN_SIGNATURE, TOKEN_HEADER } from "../lib/server.mjs";
 import { createStore } from "../lib/store.mjs";
 import {
   aggregateUsage,
@@ -471,6 +472,129 @@ describe("magpie provider catalog & routing adaptation", () => {
     const bareProv = cat.providers.find((p) => p.id === "custom-bare");
     expect(bareProv.models.map((m) => m.id)).toEqual(["standalone-bare-model"]);
   });
+
+  test("includes active group-only (unlisted) providers from /v1/magpie/accounts without flooding listed providers", async () => {
+    const modelsPayload = [
+      {
+        id: "group/deepseek",
+        display_name: "DeepSeek路由组",
+        magpie_label: "DeepSeek路由组",
+        owned_by: "relay-hidden",
+        native_endpoints: ["/v1/chat/completions"],
+      },
+      {
+        id: "listed-p/picked-only",
+        display_name: "Picked Only",
+        magpie_label: "Picked Only · Listed P",
+        owned_by: "listed-p",
+        native_endpoints: ["/v1/chat/completions"],
+      },
+    ];
+    const accountsPayload = [
+      {
+        provider: "listed-p",
+        providerName: "Listed P",
+        id: "k1",
+        on: true,
+        models: [
+          { id: "listed-p/picked-only", display_name: "Picked Only", owned_by: "listed-p" },
+          { id: "listed-p/unpicked-noise", display_name: "Unpicked Noise", owned_by: "listed-p" },
+        ],
+      },
+      {
+        provider: "relay-hidden",
+        providerName: "仅路由中转",
+        id: "k2",
+        on: true,
+        models: [
+          {
+            id: "relay-hidden/deepseek-v4",
+            display_name: "DeepSeek V4",
+            magpie_label: "DeepSeek V4 · 仅路由中转",
+            owned_by: "relay-hidden",
+            native_endpoints: ["/v1/chat/completions"],
+            reasoning: true,
+            reasoning_levels: ["low", "high"],
+          },
+          {
+            id: "relay-hidden/text-embedding-3",
+            display_name: "Embedding",
+            kind: "embedding",
+            owned_by: "relay-hidden",
+            native_endpoints: ["/v1/embeddings"],
+          },
+        ],
+      },
+      {
+        provider: "relay-hidden",
+        providerName: "仅路由中转",
+        id: "k3",
+        on: true,
+        models: [
+          {
+            id: "relay-hidden/deepseek-v4",
+            display_name: "DeepSeek V4",
+            owned_by: "relay-hidden",
+          },
+          {
+            id: "relay-hidden/claude-sonnet-4-6",
+            display_name: "Claude Sonnet 4.6",
+            owned_by: "relay-hidden",
+            native_endpoints: ["/v1/messages"],
+          },
+        ],
+      },
+      {
+        provider: "turned-off",
+        providerName: "已关闭提供商",
+        id: "k4",
+        on: false,
+        models: [{ id: "turned-off/gpt-5", display_name: "GPT-5", owned_by: "turned-off" }],
+      },
+    ];
+
+    const cat = await fetchMagpieCatalog({
+      gatewayUrl: "http://127.0.0.1:3425",
+      fetchImpl: async (url) => {
+        if (String(url).includes("/v1/magpie/accounts")) {
+          return Response.json({ object: "list", data: accountsPayload });
+        }
+        return Response.json({ object: "list", data: modelsPayload });
+      },
+    });
+
+    // Listed provider keeps ONLY its picked model from /v1/models
+    const listed = cat.providers.find((p) => p.id === "listed-p");
+    expect(listed).toBeTruthy();
+    expect(listed.unlisted).toBe(false);
+    expect(listed.models.map((m) => m.id)).toEqual(["listed-p/picked-only"]);
+
+    // Active group-only (unlisted) provider is recovered, deduplicated across accounts, and non-chat filtered
+    const hidden = cat.providers.find((p) => p.id === "relay-hidden");
+    expect(hidden).toBeTruthy();
+    expect(hidden.unlisted).toBe(true);
+    expect(hidden.name).toBe("仅路由中转");
+    expect(hidden.models.map((m) => m.id)).toEqual([
+      "relay-hidden/deepseek-v4",
+      "relay-hidden/claude-sonnet-4-6",
+    ]);
+    expect(hidden.models[1].recommendedApi).toBe("messages");
+
+    // Disabled/off provider is NOT included
+    expect(cat.providers.find((p) => p.id === "turned-off")).toBeUndefined();
+
+    // Older Magpie without /v1/magpie/accounts (404) still succeeds cleanly
+    const legacy = await fetchMagpieCatalog({
+      gatewayUrl: "http://127.0.0.1:3425",
+      fetchImpl: async (url) => {
+        if (String(url).includes("/v1/magpie/accounts")) {
+          return new Response("Not Found", { status: 404 });
+        }
+        return Response.json({ object: "list", data: modelsPayload });
+      },
+    });
+    expect(legacy.providers.map((p) => p.id).sort()).toEqual(["group", "listed-p"]);
+  });
 });
 
 describe("lmfpd-sdk 4-protocol buildRequest sanity", () => {
@@ -785,12 +909,61 @@ describe("loopback server security, SSE & scheduler", () => {
     });
     try {
       const busyPort = blocker.port;
-      await pluginEntry.server({}, { port: busyPort, dataDir: dir, _retryDelaysMs: [10] });
+      await pluginEntry.server({}, { port: busyPort, dataDir: dir, _retryDelaysMs: [10], _retryPollMs: 5000 });
       expect(pluginInternal.getPort()).toBeNull();
+      expect(pluginInternal.isWaitingForPort()).toBe(true);
       expect(pluginInternal.getLastError()).toContain("already in use");
     } finally {
       pluginInternal.stop();
       blocker.stop(true);
+    }
+  });
+
+  test("plugin index.mjs returns promptly during host handover and takes over configured port once released", async () => {
+    const dir = makeTempDir();
+    const outgoingHost = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(req) {
+        const u = new URL(req.url);
+        if (u.pathname === "/api/identity") {
+          return Response.json({
+            ok: true,
+            plugin: "magpie-fingerprint",
+            signature: PLUGIN_SIGNATURE,
+            version: "0.4.0",
+          });
+        }
+        return new Response("old host");
+      },
+    });
+    try {
+      const targetPort = outgoingHost.port;
+      await pluginEntry.server(
+        {},
+        { port: targetPort, dataDir: dir, _retryDelaysMs: [10], _retryPollMs: 25 },
+      );
+      expect(pluginInternal.getPort()).toBeNull();
+      expect(pluginInternal.isWaitingForPort()).toBe(true);
+      expect(pluginInternal.getLastError()).toContain("another magpie-fingerprint host");
+
+      // Simulate the outgoing Magpie Bun host exiting after the new host's server() answered.
+      outgoingHost.stop(true);
+
+      const deadline = Date.now() + 2000;
+      while (pluginInternal.getPort() !== targetPort && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      expect(pluginInternal.getPort()).toBe(targetPort);
+      expect(pluginInternal.isWaitingForPort()).toBe(false);
+      expect(pluginInternal.getLastError()).toBeNull();
+
+      const pageRes = await localFetch(`http://127.0.0.1:${targetPort}/`);
+      expect(pageRes.status).toBe(200);
+      expect(pageRes.headers.get("content-security-policy")).toContain("frame-ancestors 'self'");
+    } finally {
+      pluginInternal.stop();
+      outgoingHost.stop(true);
     }
   });
 
