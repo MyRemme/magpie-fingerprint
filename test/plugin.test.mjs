@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildRequest } from "lmfpd-sdk";
@@ -1746,6 +1746,66 @@ describe("reference bank coverage, serviceTier, async DPAPI, scheduler & webhook
     const bankModelsJson = await bankModelsRes.json();
     expect(bankModelsJson.ok).toBe(true);
     expect(Array.isArray(bankModelsJson.models)).toBe(true);
+    jobs.stopAll();
+    scheduler.stop();
+  });
+
+  test("declares provider context-menu action, serves no-store icon probes, and filters non-chat unlisted models", async () => {
+    const pkg = JSON.parse(readFileSync(join(import.meta.dir, "..", "package.json"), "utf8"));
+    const providerAction = pkg.magpie?.actions?.find((a) => a.menu === "provider");
+    expect(providerAction).toBeTruthy();
+    expect(providerAction.id).toBe("fingerprint");
+    expect(providerAction.titles?.zh).toBeTruthy();
+
+    // Verify /icon.svg?probe= returns no-store for shell readiness probing
+    const dir = makeTempDir();
+    const store = createStore({ dataDir: dir });
+    const jobs = createJobManager({ store, notifyImpl: () => ({ sent: false }) });
+    const scheduler = createScheduler({ store, jobs });
+    const server = createLoopbackServer({ port: 0, store, jobs, scheduler });
+    server.start();
+    activeServers.push(server);
+
+    const probeIcon = await localFetch(`http://127.0.0.1:${server.port}/icon.svg?probe=1`);
+    expect(probeIcon.status).toBe(200);
+    expect(probeIcon.headers.get("cache-control")).toBe("no-store");
+
+    const normalIcon = await localFetch(`http://127.0.0.1:${server.port}/icon.svg`);
+    expect(normalIcon.status).toBe(200);
+    expect(normalIcon.headers.get("cache-control")).toContain("max-age");
+
+    // Verify unlisted account catalog filters obvious non-chat models by ID while keeping chat models
+    const parsed = parseMagpieCatalog([], "http://127.0.0.1:3425", {
+      accounts: [
+        {
+          provider: "relay-hidden",
+          providerName: "Hidden Relay",
+          on: true,
+          models: [
+            { id: "claude-sonnet-4-5", display_name: "Claude Sonnet 4.5" },
+            { id: "text-embedding-3-large", display_name: "Embedding 3 Large" },
+            { id: "whisper-1", display_name: "Whisper" },
+            { id: "dall-e-3", display_name: "DALL-E 3" },
+            { id: "bge-reranker-v2-m3", display_name: "BGE Reranker" },
+          ],
+        },
+      ],
+    });
+    const prov = parsed.providers.find((p) => p.id === "relay-hidden");
+    expect(prov).toBeTruthy();
+    expect(prov.unlisted).toBe(true);
+    expect(prov.models.map((m) => m.rawModel)).toEqual(["claude-sonnet-4-5"]);
+
+    // Verify shell & workbench client scripts parse cleanly without syntax errors
+    const appJs = readFileSync(join(import.meta.dir, "..", "page", "app.js"), "utf8");
+    const workbenchJs = readFileSync(join(import.meta.dir, "..", "ui", "workbench.js"), "utf8");
+    expect(() => new Function(appJs)).not.toThrow();
+    expect(() => new Function(workbenchJs)).not.toThrow();
+    expect(appJs).toContain("onAction");
+    expect(appJs).toContain("probePluginImage");
+    expect(workbenchJs).toContain("connectMagpieParentBridge");
+    expect(workbenchJs).toContain("providerMonogramSvg");
+
     jobs.stopAll();
     scheduler.stop();
   });

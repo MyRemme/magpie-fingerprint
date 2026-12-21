@@ -1,6 +1,6 @@
 {
   "name": "magpie-fingerprint",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "description": "Model fingerprint detection page plugin for Magpie powered by Dubias (lmfpd-sdk) — pick connected Magpie providers directly, 5-language challenges, downgrade alerts, and scheduled health checks.",
   "type": "module",
   "main": "./index.mjs",
@@ -74,6 +74,17 @@
         "port": 43881,
         "option": "port"
       }
-    }
+    },
+    "actions": [
+      {
+        "id": "fingerprint",
+        "menu": "provider",
+        "title": "Fingerprint Check",
+        "titles": {
+          "zh": "指纹检测",
+          "zh-TW": "指紋檢測"
+        }
+      }
+    ]
   }
 }

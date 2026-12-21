@@ -27,6 +27,7 @@
       saveFailed: "保存失败，请稍后重试（选项限频每秒一次）。",
       providersReady: "已读取 Magpie 提供商：",
       checkingService: "正在核验本地检测服务…",
+      waitingService: "正在等待本地检测服务就绪，请稍候…",
       portInUseOther: "当前端口已被其他程序占用，请在下方更换端口并保存设置后重载插件。",
       serviceNotRunning: "未检测到模型指纹检测服务（端口被占用或服务未启动），请稍候重试、更换端口或在 Magpie 插件页重新启用本插件。",
       remoteUnsupported: "当前通过远程浏览器访问且 Magpie 未提供服务转发地址，请升级 Magpie 或通过 SSH 转发插件端口到本机。",
@@ -53,6 +54,7 @@
       saveFailed: "Failed to save (options are throttled to once per second).",
       providersReady: "Magpie providers read: ",
       checkingService: "Verifying local workbench service…",
+      waitingService: "Waiting for local workbench service to become ready…",
       portInUseOther: "This port is occupied by another program. Pick a different port below, save, and reload the plugin.",
       serviceNotRunning: "Workbench service did not answer on this port (port in use or service stopped). Retry in a moment, pick another port below, or toggle the plugin in Magpie.",
       remoteUnsupported: "Upgrade Magpie for remote plugin service proxying, or forward the plugin port to this computer over SSH.",
@@ -68,6 +70,8 @@
   let providerCount = 0;
   let providerMap = {};
   let providerIconMap = {};
+  let requestedProvider = { id: "", name: "" };
+  let navRunId = 0;
 
   function normalizeProviderIcon(raw) {
     const icon = String(raw || "").trim();
@@ -110,11 +114,11 @@
     try {
       const u = new URL(injected.trim(), location.href);
       if (u.protocol !== "http:" && u.protocol !== "https:") return "";
-      // Legacy Wails desktop URL without proxy path has no TCP listener on custom ports.
-      if (
-        (u.hostname === "wails.localhost" || u.hostname.endsWith(".wails.localhost")) &&
-        !u.pathname.includes("_magpie/service")
-      ) {
+      // Only URLs routed through Magpie's /_magpie/service proxy provide Magpie's
+      // built-in host startup wait & auto-retry splash. Direct loopback URLs such as
+      // http://127.0.0.1:43881/ must go through our own readiness check first so a
+      // cold-start or hot-reload race never lands on Chromium's "refused to connect" page.
+      if (!u.pathname.includes("_magpie/service")) {
         return "";
       }
       if (!u.pathname.endsWith("/")) u.pathname += "/";
@@ -124,15 +128,36 @@
     }
   }
 
-  function serviceBaseUrl() {
-    const proxyUrl = resolveProxyServiceUrl();
-    if (proxyUrl) return proxyUrl.replace(/\/+$/, "");
+  function resolveDirectServiceBaseUrl() {
+    const injected = window.magpie?.service;
+    if (typeof injected === "string" && injected.trim()) {
+      try {
+        const u = new URL(injected.trim(), location.href);
+        if (
+          (u.protocol === "http:" || u.protocol === "https:") &&
+          !u.pathname.includes("_magpie/service") &&
+          u.hostname !== "wails.localhost" &&
+          !u.hostname.endsWith(".wails.localhost") &&
+          isLoopbackHost(u.hostname)
+        ) {
+          return u.origin;
+        }
+      } catch {
+        // fall through to configured port
+      }
+    }
     const savedPort = (() => {
       const p = Number(savedOptions?.port);
       return Number.isInteger(p) && p >= 1024 && p <= 65535 ? p : null;
     })();
     const fallbackPort = savedPort ?? DEFAULT_PORT;
     return `http://127.0.0.1:${fallbackPort}`;
+  }
+
+  function serviceBaseUrl() {
+    const proxyUrl = resolveProxyServiceUrl();
+    if (proxyUrl) return proxyUrl.replace(/\/+$/, "");
+    return resolveDirectServiceBaseUrl();
   }
 
   function gatewayUrl() {
@@ -236,6 +261,72 @@
     }
   }
 
+  function probePluginImage(baseUrl, timeoutMs = 1500) {
+    return new Promise((resolve) => {
+      let settled = false;
+      let cspBlocked = false;
+      const img = new Image();
+      const finish = (status) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        window.removeEventListener("securitypolicyviolation", onViolation, true);
+        document.removeEventListener("securitypolicyviolation", onViolation, true);
+        img.onload = null;
+        img.onerror = null;
+        resolve({ status });
+      };
+      const onViolation = (ev) => {
+        const dir = String(ev.effectiveDirective || ev.violatedDirective || "").toLowerCase();
+        if (dir.includes("img-src") || dir.includes("default-src")) {
+          cspBlocked = true;
+          finish("csp_blocked");
+        }
+      };
+      window.addEventListener("securitypolicyviolation", onViolation, true);
+      document.addEventListener("securitypolicyviolation", onViolation, true);
+      const timer = setTimeout(() => finish(cspBlocked ? "csp_blocked" : "unreachable"), timeoutMs);
+      img.onload = () => finish("ok");
+      img.onerror = () => {
+        // Yield briefly so any queued securitypolicyviolation fires first.
+        setTimeout(() => finish(cspBlocked ? "csp_blocked" : "unreachable"), 80);
+      };
+      img.src = `${baseUrl}/icon.svg?probe=${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    });
+  }
+
+  function sleep(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+
+  async function waitForLocalService(baseUrl, runId, { maxWaitMs = 12_000, intervalMs = 250 } = {}) {
+    const deadline = Date.now() + maxWaitMs;
+    let useImgOnly = false;
+    while (runId === navRunId) {
+      let probe;
+      if (!useImgOnly) {
+        probe = await verifyPluginService(baseUrl);
+        if (probe.status === "csp_blocked") {
+          useImgOnly = true;
+          probe = await probePluginImage(baseUrl);
+        }
+      } else {
+        probe = await probePluginImage(baseUrl);
+      }
+
+      if (runId !== navRunId) return { status: "cancelled" };
+      if (probe.status === "ok" || probe.status === "other" || probe.status === "csp_blocked") {
+        return probe;
+      }
+      if (Date.now() >= deadline) {
+        return probe;
+      }
+      setStatus("waitingService", false);
+      await sleep(intervalMs);
+    }
+    return { status: "cancelled" };
+  }
+
   let navFallbackTimer = null;
 
   function armNavigationFallback() {
@@ -245,7 +336,18 @@
     }, 4500);
   }
 
+  function setRequestedProvider(provider) {
+    const id = String(provider?.id || "").trim();
+    if (!id) return false;
+    requestedProvider = {
+      id,
+      name: String(provider?.name || "").trim(),
+    };
+    return true;
+  }
+
   async function navigateToWorkbench() {
+    const runId = ++navRunId;
     const proxyUrl = resolveProxyServiceUrl();
     let target;
     if (proxyUrl) {
@@ -257,9 +359,10 @@
         setStatus("remoteUnsupported", true);
         return;
       }
-      const base = serviceBaseUrl();
+      const base = resolveDirectServiceBaseUrl();
       setStatus("checkingService", false);
-      const probe = await verifyPluginService(base);
+      const probe = await waitForLocalService(base, runId);
+      if (runId !== navRunId || probe.status === "cancelled") return;
       if (probe.status === "other") {
         setStatus("portInUseOther", true);
         return;
@@ -272,15 +375,23 @@
     }
     target.searchParams.set("lang", lang);
     target.searchParams.set("theme", dark ? "dark" : "light");
+    if (requestedProvider.id) {
+      target.searchParams.set("provider", requestedProvider.id);
+    }
     target.hash = "ctx=" + encodeThemeHash();
-    // Pass non-credential provider names & icon references via in-memory window.name
+    // Pass non-credential provider names, icon references & action provider via in-memory window.name
     // (never placed in the URL hash; cleared immediately by the workbench on bootstrap).
     try {
-      if (Object.keys(providerMap).length || Object.keys(providerIconMap).length) {
+      const hasContext =
+        Object.keys(providerMap).length ||
+        Object.keys(providerIconMap).length ||
+        Boolean(requestedProvider.id);
+      if (hasContext) {
         window.name = JSON.stringify({
           __magpieFpCtx: 1,
           providers: providerMap,
           providerIcons: providerIconMap,
+          ...(requestedProvider.id ? { actionProvider: requestedProvider } : {}),
         });
       }
     } catch {
@@ -360,6 +471,14 @@
         dark = Boolean(t?.dark);
         applyTexts();
       });
+      if (window.magpie?.context?.provider) {
+        setRequestedProvider(window.magpie.context.provider);
+      }
+      window.magpie?.onAction?.((action) => {
+        if (setRequestedProvider(action?.provider)) {
+          navigateToWorkbench();
+        }
+      });
       savedOptions = (await magpie.options.get()) || {};
       $("port-input").value = String(savedOptions.port ?? DEFAULT_PORT);
       $("gateway-input").value = String(savedOptions.gatewayUrl ?? DEFAULT_GATEWAY);
@@ -391,9 +510,9 @@
 
     applyTexts();
     const navType = performance.getEntriesByType?.("navigation")?.[0]?.type;
-    // Auto-open the workbench directly when clicked from Magpie's sidebar,
-    // unless the user intentionally returned via Back / ?settings=1.
-    if (!stayOnShell && navType !== "back_forward" && window.magpie) {
+    // Auto-open the workbench directly when clicked from Magpie's sidebar or provider menu,
+    // unless the user intentionally returned via Back / ?settings=1 (without a provider action).
+    if ((!stayOnShell && navType !== "back_forward" && window.magpie) || (requestedProvider.id && window.magpie)) {
       navigateToWorkbench();
     }
   })();

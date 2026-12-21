@@ -36,6 +36,7 @@
     ...(hashCtx || {}),
     ...(winCtx?.providers ? { providers: winCtx.providers } : {}),
     ...(winCtx?.providerIcons ? { providerIcons: winCtx.providerIcons } : {}),
+    ...(winCtx?.actionProvider ? { actionProvider: winCtx.actionProvider } : {}),
   };
   let lang = (shellCtx?.lang || urlParams.get("lang") || navigator.language || "zh")
     .toLowerCase()
@@ -62,6 +63,15 @@
   let catalog = { providers: [], totalModels: 0 };
   let selectedModelId = "";
   let railFilter = "__all__"; // '__all__' | '__fav__' | providerId
+  let popoverBankOnly = false;
+  let pendingActionProvider = (() => {
+    const fromQuery = String(urlParams.get("provider") || "").trim();
+    const fromShell = shellCtx?.actionProvider;
+    const id = fromQuery || String(fromShell?.id || "").trim();
+    const name = String(fromShell?.name || "").trim();
+    return id ? { id, name } : null;
+  })();
+  let catalogLoaded = false;
   let favorites = new Set();
   let quickCount = 3;
   let quickThink = "low"; // 'low' | 'default'
@@ -200,6 +210,12 @@
       viaMagpie: "经 magpie",
       viaGroup: "路由组",
       viaGroupOnly: "仅路由组",
+      bankOnlyFilter: "仅参考库",
+      bankOnlyFilterTitle: "仅显示 Dubias 参考库已收录的模型",
+      unlistedCatalogHint:
+        "因 Magpie 接口仅返回仅路由组账号的全量目录，已自动置顶收藏与参考库支持模型；可搜索或点击右上角「仅参考库」筛选。",
+      actionProviderSelected: "已定位到供应商：",
+      actionProviderNotFound: "未在当前已启用的 Magpie 提供商中找到：",
       noProviders: "未从 Magpie 网关读取到可用提供商，请确认 Magpie 正在运行或切换「外部接口」。",
       emptyFavs: "还没有星标收藏的模型。点击模型右侧 ☆ 即可收藏。",
       noMatchFilter: "没有匹配的提供商或模型。",
@@ -359,6 +375,12 @@
       viaMagpie: "via magpie",
       viaGroup: "Group",
       viaGroupOnly: "Group-only",
+      bankOnlyFilter: "In Bank",
+      bankOnlyFilterTitle: "Only show models covered by the Dubias reference bank",
+      unlistedCatalogHint:
+        "Magpie exposes the full model catalog for group-only accounts; starred and in-bank models are prioritized first — filter above as needed.",
+      actionProviderSelected: "Focused provider: ",
+      actionProviderNotFound: "Provider not found among active Magpie providers: ",
       noProviders: "No Magpie providers loaded. Check gateway or switch to External API.",
       emptyFavs: "No starred models yet. Click ☆ beside any model to favorite it.",
       noMatchFilter: "No matching providers or models.",
@@ -506,6 +528,7 @@
         bankModels = data.models;
         renderTrigger();
         renderExternalBankBadge();
+        if (!$("model-popover").hidden) renderPopover();
       }
     } catch {
       // non-fatal
@@ -598,24 +621,120 @@
     if (k.includes("commandcode")) {
       return magpieSlugSvg("commandcode");
     }
-    // ZCode: black rounded square with crisp white Z (matches Magpie Screenshot 2)
-    if (k.includes("zcode") || k.includes("glm")) {
+    // ZCode: black rounded square with crisp white Z
+    if (k.includes("zcode") || /\bglm\b/.test(k) || k.includes("zhipu") || k.includes("bigmodel")) {
       return `<svg viewBox="0 0 24 24"><rect x="2" y="2" width="20" height="20" rx="5" fill="#18181b"/><path d="M7.5 8h9L7.5 16h9" fill="none" stroke="#fff" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
     }
-    // WorkBuddy: emerald rounded square with white W mark (matches Magpie Screenshot 2)
+    // WorkBuddy: matches Magpie provider icon (emerald/mint rounded tile with tilted white bot head & cat ears)
     if (k.includes("workbuddy")) {
-      return `<svg viewBox="0 0 24 24"><rect x="2" y="2" width="20" height="20" rx="5" fill="#16a34a"/><path d="M6.5 8.5 9 15.5l3-5 3 5 2.5-7" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+      return `<svg viewBox="0 0 24 24" aria-hidden="true"><defs><linearGradient id="wb-g" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#14d8a1"/><stop offset="100%" stop-color="#07b57d"/></linearGradient></defs><rect x="2" y="2" width="20" height="20" rx="5.5" fill="url(#wb-g)"/><g transform="rotate(-14 12 12)"><path d="M6.3 10.2V7.2l2.6 1.7h6.2l2.6-1.7v3c.9.5 1.3 1.4 1.3 2.5v3.1c0 1.4-1.1 2.5-2.5 2.5H7.5c-1.4 0-2.5-1.1-2.5-2.5v-3.1c0-1.1.4-2 1.3-2.5Z" fill="#fff"/><rect x="8.8" y="12.2" width="2.1" height="3.2" rx="1.05" fill="#0bb57d"/><rect x="13.1" y="12.2" width="2.1" height="3.2" rx="1.05" fill="#0bb57d"/></g></svg>`;
     }
-    // Qoder: solid dark circle with crisp white Q aperture (matches Magpie Screenshot 2)
-    if (k.includes("qoder") || k.includes("qwen")) {
+    // Qoder / Qwen
+    if (k.includes("qoder") || k.includes("qwen") || k.includes("dashscope") || k.includes("bailian")) {
       return `<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.5" fill="#18181b"/><circle cx="11.5" cy="11.5" r="4" fill="none" stroke="#fff" stroke-width="2.1"/><path d="m14.5 14.5 2.6 2.6" stroke="#fff" stroke-width="2.1" stroke-linecap="round"/></svg>`;
     }
-    // Trae: dark rounded visor with 2 crisp eyes (matches Magpie Screenshot 2)
+    // Trae: dark rounded visor with 2 crisp eyes
     if (k.includes("trae")) {
       return `<svg viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="4.5" fill="#18181b"/><rect x="6.5" y="9" width="3.5" height="6" rx="1" fill="#fff"/><rect x="14" y="9" width="3.5" height="6" rx="1" fill="#fff"/></svg>`;
     }
-    // Generic fallback cube (matching Magpie's default custom provider icon)
-    return magpieSlugSvg("generic", label);
+    // OpenRouter
+    if (k.includes("openrouter")) {
+      return `<svg viewBox="0 0 24 24"><rect x="2" y="2" width="20" height="20" rx="5" fill="#6467f2"/><path d="M6.5 12h4.2l3-4h3.8M10.7 12l3 4h3.8" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><circle cx="17.8" cy="8" r="1.4" fill="#fff"/><circle cx="17.8" cy="16" r="1.4" fill="#fff"/></svg>`;
+    }
+    // SiliconFlow
+    if (k.includes("siliconflow") || k.includes("硅基")) {
+      return `<svg viewBox="0 0 24 24"><rect x="2" y="2" width="20" height="20" rx="5" fill="#6d4aff"/><path d="M15.6 8.2c-1.8-1-4.8-1-5.8.6-1.1 1.7 1.1 2.7 3 3.3 2 .6 3.7 1.6 2.7 3.4-1 1.7-4.2 1.8-6.3.6" fill="none" stroke="#fff" stroke-width="2.1" stroke-linecap="round"/></svg>`;
+    }
+    // Kimi / Moonshot
+    if (k.includes("kimi") || k.includes("moonshot")) {
+      return `<svg viewBox="0 0 24 24"><rect x="2" y="2" width="20" height="20" rx="5" fill="#111827"/><path d="M8 7v10M15.8 7 10 12l6 5" fill="none" stroke="#fff" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+    }
+    // MiniMax
+    if (k.includes("minimax")) {
+      return `<svg viewBox="0 0 24 24"><rect x="2" y="2" width="20" height="20" rx="5" fill="#e11d48"/><path d="M6.5 16V8.5l5.5 5 5.5-5V16" fill="none" stroke="#fff" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+    }
+    // xAI / Grok
+    if (k.includes("xai") || k.includes("grok")) {
+      return `<svg viewBox="0 0 24 24"><rect x="2" y="2" width="20" height="20" rx="5" fill="#0f172a"/><path d="m7.5 7.5 9 9M16.5 7.5l-9 9" stroke="#fff" stroke-width="2.1" stroke-linecap="round"/></svg>`;
+    }
+    // Mistral
+    if (k.includes("mistral")) {
+      return `<svg viewBox="0 0 24 24"><rect x="2" y="2" width="20" height="20" rx="5" fill="#f97316"/><path d="M6.5 16.5v-9l5.5 4.8 5.5-4.8v9" fill="none" stroke="#fff" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+    }
+    // Groq
+    if (k.includes("groq")) {
+      return `<svg viewBox="0 0 24 24"><rect x="2" y="2" width="20" height="20" rx="5" fill="#f55036"/><circle cx="12" cy="12" r="4.8" fill="none" stroke="#fff" stroke-width="2.1"/><path d="M12 12h4.8v4.2" fill="none" stroke="#fff" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+    }
+    // Volcengine / Doubao / Ark
+    if (k.includes("volc") || k.includes("doubao") || k.includes("豆包") || k.includes("火山")) {
+      return `<svg viewBox="0 0 24 24"><rect x="2" y="2" width="20" height="20" rx="5" fill="#2563eb"/><path d="M12 6.2 17.5 16.8H6.5L12 6.2Z" fill="none" stroke="#fff" stroke-width="2" stroke-linejoin="round"/></svg>`;
+    }
+    // NVIDIA
+    if (k.includes("nvidia")) {
+      return `<svg viewBox="0 0 24 24"><rect x="2" y="2" width="20" height="20" rx="5" fill="#76b900"/><path d="M7.5 16V8l9 8V8" fill="none" stroke="#fff" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+    }
+    // GitHub / Copilot
+    if (k.includes("github") || k.includes("copilot")) {
+      return `<svg viewBox="0 0 24 24"><rect x="2" y="2" width="20" height="20" rx="5" fill="#24292f"/><circle cx="9.2" cy="12" r="1.8" fill="#fff"/><circle cx="14.8" cy="12" r="1.8" fill="#fff"/><path d="M6.5 12c0-3 2.5-5 5.5-5s5.5 2 5.5 5-2.5 5-5.5 5-5.5-2-5.5-5Z" fill="none" stroke="#fff" stroke-width="1.6"/></svg>`;
+    }
+    // Distinct color-coded monogram badge for custom/relay providers so the rail is immediately scannable
+    return providerMonogramSvg(label || key);
+  }
+
+  const MONOGRAM_PALETTE = [
+    "#3b82f6",
+    "#8b5cf6",
+    "#0ea5e9",
+    "#10b981",
+    "#f59e0b",
+    "#ec4899",
+    "#6366f1",
+    "#14b8a6",
+    "#f97316",
+    "#06b6d4",
+  ];
+
+  function extractProviderMonogram(label) {
+    const clean = String(label || "")
+      .replace(/^https?:\/\//i, "")
+      .replace(/^www\./i, "")
+      .trim();
+    if (!clean) return "";
+    // Prefer first CJK character if label starts with CJK
+    const firstChar = Array.from(clean)[0] || "";
+    if (/[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/.test(firstChar)) {
+      return firstChar;
+    }
+    const tokens = clean
+      .split(/[\s._\-/·]+/)
+      .map((s) => s.replace(/[^a-zA-Z0-9]/g, ""))
+      .filter(Boolean);
+    if (tokens.length >= 2) {
+      return (tokens[0][0] + tokens[1][0]).toUpperCase();
+    }
+    if (tokens.length === 1) {
+      const tok = tokens[0];
+      const uppers = tok.match(/[A-Z]/g);
+      if (uppers && uppers.length >= 2 && tok !== tok.toUpperCase()) {
+        return (uppers[0] + uppers[1]).toUpperCase();
+      }
+      return tok.slice(0, 2).toUpperCase();
+    }
+    return firstChar.toUpperCase();
+  }
+
+  function providerMonogramSvg(label) {
+    const mono = extractProviderMonogram(label);
+    if (!mono) return magpieSlugSvg("generic", label);
+    const seed = String(label || mono).toLowerCase();
+    let hash = 2166136261;
+    for (let i = 0; i < seed.length; i++) {
+      hash ^= seed.charCodeAt(i);
+      hash = Math.imul(hash, 16777619);
+    }
+    const bg = MONOGRAM_PALETTE[Math.abs(hash) % MONOGRAM_PALETTE.length];
+    const fontSize = mono.length === 1 ? 11.5 : 9.6;
+    return `<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="2" width="20" height="20" rx="5.5" fill="${bg}"/><text x="12" y="12.6" text-anchor="middle" dominant-baseline="central" fill="#ffffff" font-family="system-ui,-apple-system,sans-serif" font-size="${fontSize}" font-weight="700" letter-spacing="-0.02em">${escapeHtml(mono)}</text></svg>`;
   }
 
   const ICON_ALL = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="6.5" height="6.5" rx="1.5"/><rect x="13.5" y="4" width="6.5" height="6.5" rx="1.5"/><rect x="4" y="13.5" width="6.5" height="6.5" rx="1.5"/><rect x="13.5" y="13.5" width="6.5" height="6.5" rx="1.5"/></svg>`;
@@ -628,6 +747,10 @@
     document.querySelectorAll("[data-t]").forEach((el) => {
       el.textContent = t(el.dataset.t);
     });
+    const bankChip = $("popover-bank-only");
+    if (bankChip) bankChip.title = t("bankOnlyFilterTitle");
+    const popFilter = $("popover-filter");
+    if (popFilter) popFilter.placeholder = lang === "zh" ? "筛选..." : "Filter...";
   }
 
   function showMsg(msg, level = "") {
@@ -916,10 +1039,7 @@
     }
   });
 
-  $("main-tabs").addEventListener("click", async (e) => {
-    const btn = e.target.closest("button[data-tab]");
-    if (!btn) return;
-    const tab = btn.dataset.tab;
+  function switchTab(tab) {
     $("main-tabs").querySelectorAll("button").forEach((b) => {
       b.setAttribute("aria-selected", String(b.dataset.tab === tab));
     });
@@ -936,6 +1056,12 @@
         updateAnomalyBadge(0);
       }
     }
+  }
+
+  $("main-tabs").addEventListener("click", (e) => {
+    const btn = e.target.closest("button[data-tab]");
+    if (!btn) return;
+    switchTab(btn.dataset.tab);
   });
 
   function setSourceMode(mode) {
@@ -1148,8 +1274,11 @@
     const sections = [];
     for (const p of provs) {
       if (railFilter !== "__all__" && railFilter !== "__fav__" && p.id !== railFilter) continue;
-      const models = p.models.filter((m) => {
+      let models = p.models.filter((m) => {
         if (railFilter === "__fav__" && !favorites.has(m.id)) return false;
+        if (popoverBankOnly && bankModels.length > 0 && !matchModelInBankClient(m.rawModel, m.displayName).matched) {
+          return false;
+        }
         if (!q) return true;
         return (
           p.name.toLowerCase().includes(q) ||
@@ -1159,6 +1288,19 @@
         );
       });
       if (!models.length) continue;
+
+      if (p.unlisted && models.length > 1) {
+        models = [...models].sort((a, b) => {
+          const favDiff = Number(favorites.has(b.id)) - Number(favorites.has(a.id));
+          if (favDiff !== 0) return favDiff;
+          if (bankModels.length > 0) {
+            const bankA = matchModelInBankClient(a.rawModel, a.displayName).matched ? 1 : 0;
+            const bankB = matchModelInBankClient(b.rawModel, b.displayName).matched ? 1 : 0;
+            if (bankB !== bankA) return bankB - bankA;
+          }
+          return 0;
+        });
+      }
 
       const rowsHtml = models
         .map((m) => {
@@ -1180,9 +1322,12 @@
         })
         .join("");
 
-      const groupHeading = p.unlisted ? `${p.name} · ${t("viaGroupOnly")}` : p.name;
+      const groupHeading = p.unlisted ? `${p.name} · ${t("viaGroupOnly")} (${models.length})` : p.name;
+      const unlistedNote = p.unlisted
+        ? `<div class="popover-unlisted-note">${escapeHtml(t("unlistedCatalogHint"))}</div>`
+        : "";
       sections.push(
-        `<div class="popover-group-title">${escapeHtml(groupHeading)}</div>${rowsHtml}`,
+        `<div class="popover-group-title">${escapeHtml(groupHeading)}</div>${unlistedNote}${rowsHtml}`,
       );
     }
 
@@ -1204,6 +1349,14 @@
   });
 
   $("popover-filter").addEventListener("input", () => {
+    renderPopover();
+    $("popover-list").scrollTop = 0;
+  });
+
+  $("popover-bank-only")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    popoverBankOnly = !popoverBankOnly;
+    $("popover-bank-only").setAttribute("aria-pressed", String(popoverBankOnly));
     renderPopover();
     $("popover-list").scrollTop = 0;
   });
@@ -1247,11 +1400,143 @@
     closePopover();
   });
 
+  function findProviderForAction(target) {
+    const provs = catalog.providers || [];
+    const targetId = String(target?.id || "").trim();
+    const targetName = String(target?.name || "").trim();
+    if (!targetId && !targetName) return null;
+    if (targetId) {
+      const exact = provs.find((p) => p.id === targetId);
+      if (exact) return exact;
+      const lower = targetId.toLowerCase();
+      const ci = provs.find((p) => p.id.toLowerCase() === lower);
+      if (ci) return ci;
+    }
+    if (targetName) {
+      const nameLow = targetName.toLowerCase();
+      const byName = provs.find((p) => String(p.name || "").trim().toLowerCase() === nameLow);
+      if (byName) return byName;
+    }
+    return null;
+  }
+
+  function pickPreferredModelForProvider(provider) {
+    if (!provider?.models?.length) return null;
+    const favHit = provider.models.find((m) => favorites.has(m.id));
+    if (favHit) return favHit;
+    if (bankModels.length > 0) {
+      const bankHit = provider.models.find((m) => matchModelInBankClient(m.rawModel, m.displayName).matched);
+      if (bankHit) return bankHit;
+    }
+    return provider.models[0];
+  }
+
+  function applyPendingProviderAction({ openPickerIfMulti = true } = {}) {
+    if (!pendingActionProvider || !catalogLoaded) return false;
+    const target = pendingActionProvider;
+    pendingActionProvider = null;
+
+    switchTab("detect");
+    setSourceMode("magpie");
+
+    const matched = findProviderForAction(target);
+    if (!matched || !matched.models.length) {
+      showMsg(`${t("actionProviderNotFound")}${target.name || target.id}`, "warn");
+      return false;
+    }
+
+    railFilter = matched.id;
+    const chosen = pickPreferredModelForProvider(matched);
+    if (chosen) {
+      selectedModelId = chosen.id;
+    }
+    renderTrigger();
+
+    if (openPickerIfMulti && matched.models.length > 1) {
+      $("popover-filter").value = "";
+      openPopover();
+      const railBtn = $("popover-rail").querySelector(`button[data-rail="${CSS.escape(matched.id)}"]`);
+      railBtn?.scrollIntoView?.({ block: "nearest" });
+    } else {
+      closePopover();
+    }
+    showMsg(`${t("actionProviderSelected")}${matched.name}${chosen ? ` · ${chosen.displayName}` : ""}`);
+    return true;
+  }
+
+  async function handleIncomingProviderAction(provider) {
+    const id = String(provider?.id || "").trim();
+    if (!id) return;
+    pendingActionProvider = {
+      id,
+      name: String(provider?.name || "").trim(),
+    };
+    if (!catalogLoaded) return;
+    if (!findProviderForAction(pendingActionProvider)) {
+      await loadMagpieCatalog();
+    } else {
+      applyPendingProviderAction({ openPickerIfMulti: true });
+    }
+  }
+
+  // Lightweight Magpie parent postMessage bridge so hot provider context-menu actions
+  // and live theme/language switches keep working after navigating to the loopback workbench.
+  function connectMagpieParentBridge() {
+    if (!window.parent || window.parent === window) return;
+    const helloId = 9001;
+    window.addEventListener("message", (ev) => {
+      if (ev.source !== window.parent) return;
+      const msg = ev.data;
+      if (!msg || msg.magpie !== 1) return;
+      if (msg.event === "theme" && msg.data && typeof msg.data === "object") {
+        applyHostThemeEnvelope(msg.data);
+        return;
+      }
+      if (msg.event === "action" && msg.data?.provider?.id) {
+        handleIncomingProviderAction(msg.data.provider);
+        return;
+      }
+      if (msg.id === helloId && !msg.error && msg.result && typeof msg.result === "object") {
+        applyHostThemeEnvelope(msg.result);
+        if (!pendingActionProvider && msg.result.context?.provider?.id) {
+          handleIncomingProviderAction(msg.result.context.provider);
+        }
+      }
+    });
+    try {
+      window.parent.postMessage({ magpie: 1, id: helloId, method: "hello" }, "*");
+    } catch {
+      // standalone or blocked parent
+    }
+  }
+
+  function applyHostThemeEnvelope(env) {
+    if (!env || typeof env !== "object") return;
+    if (typeof env.dark === "boolean") {
+      theme = env.dark ? "dark" : "light";
+    }
+    if (typeof env.lang === "string" && env.lang.trim()) {
+      lang = env.lang.trim().toLowerCase().startsWith("zh") ? "zh" : "en";
+    }
+    if (env.tokens && typeof env.tokens === "object") {
+      for (const [k, v] of Object.entries(env.tokens)) {
+        if (typeof v !== "string") continue;
+        const prop = k.startsWith("--magpie-") ? k : `--magpie-${k}`;
+        document.documentElement.style.setProperty(prop, v);
+      }
+    }
+    applyThemeAndLang();
+    renderTrigger();
+  }
+
   async function loadMagpieCatalog() {
     $("btn-refresh-providers").disabled = true;
     try {
       catalog = await apiFetch("/api/magpie/providers");
-      if (!findModelEntry(selectedModelId)) {
+      catalogLoaded = true;
+      if (pendingActionProvider) {
+        applyPendingProviderAction({ openPickerIfMulti: true });
+      } else if (!findModelEntry(selectedModelId)) {
         const firstNonGroup = catalog.providers.find((p) => !p.isGroup && p.models.length);
         const firstAny = catalog.providers.find((p) => p.models.length);
         selectedModelId = (firstNonGroup || firstAny)?.models[0]?.id || "";
@@ -1260,6 +1545,7 @@
       populateTargetProviderSelect();
     } catch (err) {
       catalog = { providers: [], totalModels: 0 };
+      catalogLoaded = true;
       renderTrigger();
       showMsg(err.message, "warn");
     } finally {
@@ -2341,6 +2627,7 @@
     applyThemeAndLang();
     enhanceAllSelects();
     bindDialogBackdropClose();
+    connectMagpieParentBridge();
     try {
       if (
         (shellCtx?.providers && Object.keys(shellCtx.providers).length) ||

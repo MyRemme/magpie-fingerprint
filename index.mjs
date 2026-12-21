@@ -18,7 +18,9 @@ let lastStartError = null;
 let pluginOptions = {};
 let exitHooksBound = false;
 
-const RETRY_DELAYS_MS = [150, 300];
+const RETRY_DELAYS_MS = [100, 150, 250];
+const DEFAULT_TAKEOVER_FAST_POLL_MS = 150;
+const DEFAULT_TAKEOVER_FAST_WINDOW_MS = 10_000;
 const DEFAULT_TAKEOVER_POLL_MS = 1000;
 const EXPECTED_PLUGIN_ID = "magpie-fingerprint";
 
@@ -69,7 +71,7 @@ function bindExitHooksOnce() {
 
 function clearTakeoverTimer() {
   if (takeoverTimer) {
-    clearInterval(takeoverTimer);
+    clearTimeout(takeoverTimer);
     takeoverTimer = null;
   }
   pendingPort = null;
@@ -117,27 +119,40 @@ async function probeOwnServiceOnPort(port) {
 function scheduleBackgroundTakeover(port, pollMs) {
   clearTakeoverTimer();
   pendingPort = port;
-  takeoverTimer = setInterval(() => {
-    if (reconciling || !activeServer || activePort === port || pendingPort !== port) return;
-    reconciling = true;
-    try {
-      activeServer.start(port);
-      activePort = activeServer.port;
-      lastStartError = null;
-      clearTakeoverTimer();
-      activeScheduler?.start();
-      console.log(`[magpie-fingerprint] workbench listening on http://127.0.0.1:${activePort}`);
-    } catch (err) {
-      if (!isPortBindError(err)) {
-        lastStartError = err?.message ?? String(err);
-        console.error(`[magpie-fingerprint] ${lastStartError}`);
-        stopRunning();
+  const startedAt = Date.now();
+  const fastPollMs = Math.min(pollMs, DEFAULT_TAKEOVER_FAST_POLL_MS);
+
+  const scheduleNext = () => {
+    if (!activeServer || activePort === port || pendingPort !== port) return;
+    const elapsed = Date.now() - startedAt;
+    const delay = elapsed < DEFAULT_TAKEOVER_FAST_WINDOW_MS ? fastPollMs : pollMs;
+    takeoverTimer = setTimeout(() => {
+      takeoverTimer = null;
+      if (reconciling || !activeServer || activePort === port || pendingPort !== port) return;
+      reconciling = true;
+      try {
+        activeServer.start(port);
+        activePort = activeServer.port;
+        lastStartError = null;
+        clearTakeoverTimer();
+        activeScheduler?.start();
+        console.log(`[magpie-fingerprint] workbench listening on http://127.0.0.1:${activePort}`);
+      } catch (err) {
+        if (!isPortBindError(err)) {
+          lastStartError = err?.message ?? String(err);
+          console.error(`[magpie-fingerprint] ${lastStartError}`);
+          stopRunning();
+        } else {
+          scheduleNext();
+        }
+      } finally {
+        reconciling = false;
       }
-    } finally {
-      reconciling = false;
-    }
-  }, pollMs);
-  takeoverTimer.unref?.();
+    }, delay);
+    takeoverTimer.unref?.();
+  };
+
+  scheduleNext();
 }
 
 async function startOnConfiguredPort(server, port, { retryDelays = RETRY_DELAYS_MS } = {}) {
