@@ -60,8 +60,19 @@
   let sourceMode = "magpie";
   let targetDialogMode = "magpie";
   let historySourceFilter = "all";
-  let catalog = { providers: [], totalModels: 0 };
+  let historyAccountFilter = { key: "", label: "" };
+  let catalog = { providers: [], totalModels: 0, accountsAvailable: false };
   let selectedModelId = "";
+  let detectAccountMode = "single"; // 'single' | 'batch'
+  let selectedAccountPin = "";
+  let selectedBatchAccountPins = new Set();
+  let lastAccountProviderId = "";
+  let extKeyMode = "single"; // 'single' | 'batch'
+  let selectedBatchResultIndex = -1;
+  let targetAccountMode = "default"; // 'default' | 'all_enabled' | 'specific'
+  let targetSelectedPins = new Set();
+  let targetCredMode = "single"; // 'single' | 'multi'
+  let targetCredDrafts = [];
   let railFilter = "__all__"; // '__all__' | '__fav__' | providerId
   let popoverBankOnly = false;
   let pendingActionProvider = (() => {
@@ -77,6 +88,8 @@
   let quickThink = "low"; // 'low' | 'default'
   let currentManualJob = null;
   let currentAutoJob = null;
+  let currentDefaultIntervalHours = 12;
+  let savedScheduleSnapshot = null;
   let cachedTargets = [];
   let bankModels = [];
   let dpapiSupported = true;
@@ -249,6 +262,33 @@
       cancelled: "已取消检测。",
       respModelWarn: "上游响应体返回的 response_model 与声称不一致：",
       magpieAuthTag: "Magpie",
+      accountSelectorLabel: "账号 / 密钥",
+      accountSingleMode: "单账号",
+      accountBatchMode: "多账号批量",
+      accountAutoRoute: "自动路由（默认）",
+      selectEnabledAccounts: "全选已启用",
+      selectAllAccounts: "全选",
+      clearAccounts: "清空",
+      singleKeyMode: "单密钥",
+      batchKeyMode: "多密钥批量",
+      multiKeyPoolMode: "多密钥池",
+      targetAccountScope: "账号 / 密钥轮询范围",
+      accScopeDefault: "默认路由",
+      accScopeAll: "全部已启用",
+      accScopeSpecific: "指定账号",
+      includeDisabledAccounts: "同时包含未启用的账号/密钥",
+      targetCredPoolLabel: "密钥配置",
+      addCredRow: "+ 添加密钥",
+      sampleStrategyLabel: "采样策略",
+      strategy_standard_3: "标准 3 轮",
+      strategy_adaptive_1_to_3: "省额度 1→3",
+      strategy_fast_1: "快速 1 轮",
+      needSelectAccounts: "请至少勾选 1 个账号/密钥后再开始检测。",
+      needExternalKeys: "请至少输入 1 把有效的 API Key（每行一把，支持 标签=sk-xxx）。",
+      intervalCustomOpt: "自定义…",
+      intervalFollowDefault: "跟随默认周期",
+      hoursUnit: "小时",
+      invalidIntervalHours: "轮询周期必须在 0.5 到 720 小时之间。",
     },
     en: {
       title: "Model Fingerprint",
@@ -414,6 +454,33 @@
       cancelled: "Cancelled.",
       respModelWarn: "Upstream response_model differs from claimed:",
       magpieAuthTag: "Magpie",
+      accountSelectorLabel: "Account / Key",
+      accountSingleMode: "Single",
+      accountBatchMode: "Multi Batch",
+      accountAutoRoute: "Auto Route (Default)",
+      selectEnabledAccounts: "Enabled Only",
+      selectAllAccounts: "All",
+      clearAccounts: "Clear",
+      singleKeyMode: "Single Key",
+      batchKeyMode: "Multi-Key Batch",
+      multiKeyPoolMode: "Multi-Key Pool",
+      targetAccountScope: "Account / Key Scope",
+      accScopeDefault: "Default Route",
+      accScopeAll: "All Enabled",
+      accScopeSpecific: "Specific",
+      includeDisabledAccounts: "Also include disabled accounts/keys",
+      targetCredPoolLabel: "Credentials",
+      addCredRow: "+ Add Key",
+      sampleStrategyLabel: "Sampling Strategy",
+      strategy_standard_3: "Standard 3",
+      strategy_adaptive_1_to_3: "Adaptive 1→3",
+      strategy_fast_1: "Fast 1",
+      needSelectAccounts: "Select at least one account/key to detect.",
+      needExternalKeys: "Enter at least one valid API key (one per line, optional label=sk-xxx).",
+      intervalCustomOpt: "Custom…",
+      intervalFollowDefault: "Follow Default",
+      hoursUnit: "h",
+      invalidIntervalHours: "Interval must be between 0.5 and 720 hours.",
     },
   };
 
@@ -1089,6 +1156,177 @@
     $("btn-toggle-key").setAttribute("aria-pressed", String(show));
   });
 
+  function setExtKeyMode(mode) {
+    extKeyMode = mode === "batch" ? "batch" : "single";
+    $("e-key-mode-seg")?.querySelectorAll("button").forEach((b) => {
+      b.setAttribute("aria-selected", String(b.dataset.kmode === extKeyMode));
+    });
+    if ($("e-single-key-wrap")) $("e-single-key-wrap").hidden = extKeyMode !== "single";
+    if ($("e-multi-key-wrap")) $("e-multi-key-wrap").hidden = extKeyMode !== "batch";
+  }
+
+  $("e-key-mode-seg")?.addEventListener("click", (e) => {
+    const btn = e.target.closest("button[data-kmode]");
+    if (btn) setExtKeyMode(btn.dataset.kmode);
+  });
+
+  function parseBatchExternalKeys(rawText) {
+    const lines = String(rawText || "")
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const out = [];
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      let label = "";
+      let apiKey = line;
+      const eqIdx = line.indexOf("=");
+      if (eqIdx > 0 && !line.startsWith("sk-") && !line.startsWith("Bearer ")) {
+        label = line.slice(0, eqIdx).trim();
+        apiKey = line.slice(eqIdx + 1).trim();
+      }
+      apiKey = apiKey.replace(/^Bearer\s+/i, "").trim();
+      if (!apiKey) continue;
+      out.push({
+        id: `manual-key-${out.length + 1}`,
+        label: label || `Key #${out.length + 1}`,
+        apiKey,
+      });
+    }
+    return out;
+  }
+
+  function formatAccountOptionText(acc) {
+    const parts = [acc.label || acc.pin];
+    if (acc.preferred) parts.push(lang === "zh" ? "首选" : "Primary");
+    if (acc.plan) parts.push(acc.plan);
+    else if (acc.kind === "key") parts.push("Key");
+    if (!acc.on) parts.push(lang === "zh" ? "未启用" : "Disabled");
+    return parts.join(" · ");
+  }
+
+  function renderAccountChecklistHtml(accounts, selectedSet, inputName) {
+    if (!accounts.length) {
+      return `<div class="muted-note">${lang === "zh" ? "该提供商暂未返回可用账号/密钥列表。" : "No accounts/keys reported for this provider."}</div>`;
+    }
+    return accounts
+      .map((acc) => {
+        const checked = selectedSet.has(acc.pin);
+        return `
+          <label class="account-check-row">
+            <input type="checkbox" name="${escapeHtml(inputName)}" value="${escapeHtml(acc.pin)}" ${checked ? "checked" : ""}>
+            <span class="account-check-label" title="${escapeHtml(acc.label || acc.pin)}">${escapeHtml(acc.label || acc.pin)}</span>
+            <span class="account-check-tags">
+              ${acc.preferred ? `<span class="tag info">${lang === "zh" ? "首选" : "Primary"}</span>` : ""}
+              ${acc.plan ? `<span class="tag">${escapeHtml(acc.plan)}</span>` : acc.kind === "key" ? `<span class="tag">Key</span>` : ""}
+              <span class="tag ${acc.on ? "ok" : ""}">${acc.on ? (lang === "zh" ? "已启用" : "ON") : (lang === "zh" ? "未启用" : "OFF")}</span>
+            </span>
+          </label>
+        `;
+      })
+      .join("");
+  }
+
+  function setDetectAccountMode(mode) {
+    detectAccountMode = mode === "batch" ? "batch" : "single";
+    $("m-account-mode-seg")?.querySelectorAll("button").forEach((b) => {
+      b.setAttribute("aria-selected", String(b.dataset.amode === detectAccountMode));
+    });
+    if ($("m-account-single-wrap")) $("m-account-single-wrap").hidden = detectAccountMode !== "single";
+    if ($("m-account-batch-wrap")) $("m-account-batch-wrap").hidden = detectAccountMode !== "batch";
+  }
+
+  $("m-account-mode-seg")?.addEventListener("click", (e) => {
+    const btn = e.target.closest("button[data-amode]");
+    if (btn) setDetectAccountMode(btn.dataset.amode);
+  });
+
+  function updateDetectAccountSelectedNote(accounts = []) {
+    const el = $("m-acc-selected-note");
+    if (!el) return;
+    const count = accounts.filter((a) => selectedBatchAccountPins.has(a.pin)).length;
+    el.textContent = lang === "zh" ? `已选 ${count}/${accounts.length}` : `${count}/${accounts.length} selected`;
+  }
+
+  function renderDetectAccounts(provider) {
+    const box = $("m-account-box");
+    if (!box) return;
+    const accounts = !provider || provider.isGroup ? [] : Array.isArray(provider.accounts) ? provider.accounts : [];
+    if (accounts.length < 2) {
+      box.hidden = true;
+      selectedAccountPin = "";
+      lastAccountProviderId = provider?.id || "";
+      return;
+    }
+    box.hidden = false;
+    const enabledCount = accounts.filter((a) => a.on).length;
+    if ($("m-account-count")) {
+      $("m-account-count").textContent =
+        lang === "zh" ? `${enabledCount} 启用 / 共 ${accounts.length}` : `${enabledCount} on / ${accounts.length}`;
+    }
+
+    if (lastAccountProviderId !== provider.id) {
+      lastAccountProviderId = provider.id;
+      selectedAccountPin = "";
+      selectedBatchAccountPins = new Set(
+        (enabledCount > 0 ? accounts.filter((a) => a.on) : accounts).map((a) => a.pin),
+      );
+    } else {
+      const validPins = new Set(accounts.map((a) => a.pin));
+      if (selectedAccountPin && !validPins.has(selectedAccountPin)) selectedAccountPin = "";
+      selectedBatchAccountPins = new Set([...selectedBatchAccountPins].filter((p) => validPins.has(p)));
+    }
+
+    const sel = $("m-account-select");
+    if (sel) {
+      sel.innerHTML =
+        `<option value="">${escapeHtml(t("accountAutoRoute"))}</option>` +
+        accounts
+          .map((a) => `<option value="${escapeHtml(a.pin)}">${escapeHtml(formatAccountOptionText(a))}</option>`)
+          .join("");
+      sel.value = selectedAccountPin;
+    }
+
+    const listEl = $("m-account-checklist");
+    if (listEl) {
+      listEl.innerHTML = renderAccountChecklistHtml(accounts, selectedBatchAccountPins, "m-acc-pin");
+    }
+    updateDetectAccountSelectedNote(accounts);
+    setDetectAccountMode(detectAccountMode);
+  }
+
+  $("m-account-select")?.addEventListener("change", (e) => {
+    selectedAccountPin = e.target.value || "";
+  });
+
+  $("m-account-checklist")?.addEventListener("change", (e) => {
+    const cb = e.target.closest('input[type="checkbox"]');
+    if (!cb) return;
+    if (cb.checked) selectedBatchAccountPins.add(cb.value);
+    else selectedBatchAccountPins.delete(cb.value);
+    const found = findModelEntry(selectedModelId);
+    updateDetectAccountSelectedNote(found?.provider?.accounts || []);
+  });
+
+  $("btn-m-acc-enabled")?.addEventListener("click", () => {
+    const accounts = findModelEntry(selectedModelId)?.provider?.accounts || [];
+    selectedBatchAccountPins = new Set(accounts.filter((a) => a.on).map((a) => a.pin));
+    $("m-account-checklist").innerHTML = renderAccountChecklistHtml(accounts, selectedBatchAccountPins, "m-acc-pin");
+    updateDetectAccountSelectedNote(accounts);
+  });
+  $("btn-m-acc-all")?.addEventListener("click", () => {
+    const accounts = findModelEntry(selectedModelId)?.provider?.accounts || [];
+    selectedBatchAccountPins = new Set(accounts.map((a) => a.pin));
+    $("m-account-checklist").innerHTML = renderAccountChecklistHtml(accounts, selectedBatchAccountPins, "m-acc-pin");
+    updateDetectAccountSelectedNote(accounts);
+  });
+  $("btn-m-acc-none")?.addEventListener("click", () => {
+    const accounts = findModelEntry(selectedModelId)?.provider?.accounts || [];
+    selectedBatchAccountPins = new Set();
+    $("m-account-checklist").innerHTML = renderAccountChecklistHtml(accounts, selectedBatchAccountPins, "m-acc-pin");
+    updateDetectAccountSelectedNote(accounts);
+  });
+
   // --- Quick Segmented Controls ---
   $("quick-count-seg").addEventListener("click", (e) => {
     const btn = e.target.closest("button[data-count]");
@@ -1200,6 +1438,7 @@
         : t("noProviders");
       $("trigger-provider").hidden = true;
       meta.innerHTML = "";
+      renderDetectAccounts(null);
       syncQuickThinkingControl();
       return;
     }
@@ -1238,6 +1477,7 @@
       ${model.reasoning ? `<span>${lang === "zh" ? "推理档位" : "Reasoning"}: <code>${escapeHtml(levels.join("/"))}</code></span>` : ""}
       ${model.serviceTiers?.length ? `<span>Tier: <code>${escapeHtml(model.serviceTiers.join("/"))}</code></span>` : ""}
     `;
+    renderDetectAccounts(provider);
     syncQuickThinkingControl();
   }
 
@@ -1605,6 +1845,7 @@
         return;
       }
       const { provider, model } = found;
+      const accounts = Array.isArray(provider.accounts) ? provider.accounts : [];
       body = {
         sourceMode: "magpie",
         providerId: provider.id,
@@ -1620,6 +1861,27 @@
         count: quickCount,
         timeout: Number($("a-timeout").value || 120),
       };
+      if (accounts.length >= 2) {
+        if (detectAccountMode === "batch") {
+          const picked = accounts
+            .filter((a) => selectedBatchAccountPins.has(a.pin))
+            .map((a) => ({ pin: a.pin, label: a.label || a.pin }));
+          if (!picked.length) {
+            showMsg(t("needSelectAccounts"), "warn");
+            return;
+          }
+          if (picked.length === 1) {
+            body.accountPin = picked[0].pin;
+            body.accountLabel = picked[0].label;
+          } else {
+            body.accounts = picked;
+          }
+        } else if (selectedAccountPin) {
+          const matched = accounts.find((a) => a.pin === selectedAccountPin);
+          body.accountPin = selectedAccountPin;
+          body.accountLabel = matched?.label || selectedAccountPin;
+        }
+      }
     } else {
       body = {
         sourceMode: "external",
@@ -1632,7 +1894,25 @@
         count: quickCount,
         timeout: Number($("a-timeout").value || 120),
       };
+      if (extKeyMode === "batch") {
+        const parsedKeys = parseBatchExternalKeys($("e-apikeys-batch")?.value || "");
+        if (!parsedKeys.length) {
+          showMsg(t("needExternalKeys"), "warn");
+          return;
+        }
+        if (parsedKeys.length === 1) {
+          body.apiKey = parsedKeys[0].apiKey;
+          body.credentialId = parsedKeys[0].id;
+          body.credentialLabel = parsedKeys[0].label;
+        } else {
+          body.keys = parsedKeys;
+          delete body.apiKey;
+        }
+      }
     }
+
+    selectedBatchResultIndex = -1;
+    if ($("batch-progress-box")) $("batch-progress-box").hidden = true;
 
     btnStart.disabled = true;
     btnStart.textContent = t("startingDetect");
@@ -1697,6 +1977,47 @@
         return;
       }
       const { provider, model } = found;
+      const accounts = Array.isArray(provider.accounts) ? provider.accounts : [];
+      // If provider has multiple accounts/keys, open Target Dialog prefilled with current account selection
+      if (accounts.length >= 2) {
+        let prefAccountMode = "all_enabled";
+        let prefPins = [];
+        if (detectAccountMode === "batch") {
+          const picked = accounts.filter((a) => selectedBatchAccountPins.has(a.pin)).map((a) => a.pin);
+          if (picked.length > 0) {
+            prefAccountMode = "specific";
+            prefPins = picked;
+          }
+        } else if (selectedAccountPin) {
+          prefAccountMode = "specific";
+          prefPins = [selectedAccountPin];
+        } else {
+          prefAccountMode = "all_enabled";
+        }
+        openTargetDialog(
+          {
+            id: "",
+            sourceMode: "magpie",
+            providerId: provider.id,
+            providerName: provider.name,
+            magpieModelId: model.id,
+            model: model.rawModel,
+            claimedDisplayName: model.displayName,
+            alias: `${provider.name} · ${model.displayName}`,
+            accountMode: prefAccountMode,
+            accountPins: prefPins,
+            sampleStrategy: "standard_3",
+            api: $("a-api").value,
+            effort: resolveEffectiveEffort(model) || "",
+            serviceTier: $("a-service-tier")?.value || "",
+            timeout: Number($("a-timeout").value || 120),
+            intervalHours: null,
+            enabled: true,
+          },
+          "magpie",
+        );
+        return;
+      }
       try {
         await apiFetch("/api/targets", {
           method: "POST",
@@ -1712,7 +2033,7 @@
             effort: resolveEffectiveEffort(model) || "",
             serviceTier: $("a-service-tier")?.value || "",
             timeout: Number($("a-timeout").value || 120),
-            intervalHours: 12,
+            intervalHours: null,
             enabled: true,
           },
         });
@@ -1721,6 +2042,7 @@
         showMsg(err.message, "danger");
       }
     } else {
+      const parsedKeys = extKeyMode === "batch" ? parseBatchExternalKeys($("e-apikeys-batch")?.value || "") : [];
       openTargetDialog(null, "external");
       $("t-baseurl").value = $("e-baseurl").value;
       $("t-model").value = $("e-model").value;
@@ -1728,6 +2050,19 @@
       $("t-effort").value = $("a-effort").value;
       if ($("t-service-tier")) $("t-service-tier").value = $("a-service-tier")?.value || "";
       if ($("t-timeout")) $("t-timeout").value = $("a-timeout").value || "120";
+      if (parsedKeys.length >= 2) {
+        setTargetCredMode("multi");
+        targetCredDrafts = parsedKeys.map((k) => ({
+          id: "",
+          label: k.label,
+          enabled: true,
+          authType: dpapiSupported ? "dpapi" : "env",
+          envVar: "",
+          apiKey: dpapiSupported ? k.apiKey : "",
+          configured: false,
+        }));
+        renderTargetCredPool();
+      }
     }
   });
 
@@ -1745,6 +2080,15 @@
   function jobStatusLabel(status) {
     const key = `job_${status}`;
     return (I18N[lang] && I18N[lang][key]) || (I18N.en && I18N.en[key]) || String(status || "");
+  }
+
+  function verdictTone(code, fallbackSeverity = "") {
+    if (code === "match") return "ok";
+    if (code === "family_mismatch" || code === "mismatch" || code === "not_model" || code === "error") {
+      return "danger";
+    }
+    if (code === "out_of_set") return "info";
+    return fallbackSeverity || "";
   }
 
   function renderSamples(samples = [], { allowRetry = Boolean(currentManualJob?.id) } = {}) {
@@ -1841,69 +2185,33 @@
     elapsedTimer = setInterval(update, 500);
   }
 
-  function renderManualJob(job) {
-    if (!job) return;
-    currentManualJob = job;
-    const isRunning = job.status === "running";
-    $("btn-start").disabled = isRunning;
-    $("btn-start").textContent = isRunning ? t("detectingBtn") : t("startDetect");
-    $("btn-cancel").disabled = !isRunning;
-
-    const hint = $("run-hint");
-    if (isRunning) {
-      startElapsedTimer(job.startedAt);
-    } else {
-      stopElapsedTimer();
-      if (job.status === "cancelled") {
-        hint.className = "run-hint idle";
-        hint.textContent = t("cancelled");
-        hint.hidden = false;
-      } else {
-        hint.hidden = true;
-      }
-    }
-
-    $("progress-section").hidden = false;
-    const label = job.providerName
-      ? `${job.providerName} · ${job.claimedDisplayName || job.claimedModel}`
-      : job.claimedModel;
-    $("progress-meta").textContent = `${label} · ${job.api} · ${jobStatusLabel(job.status)}`;
-    renderSamples(job.samples || [], { allowRetry: Boolean(job.id) });
-
-    const res = job.result;
-    if (!res) {
-      if (job.error && !isRunning) {
-        $("result-section").hidden = false;
-        $("verdict-card").className = "verdict-card error";
-        $("verdict-card").innerHTML = `<div class="verdict-title"><span class="dot error"></span>${escapeHtml(t("verdict_error"))}</div><div class="verdict-meta">${escapeHtml(job.error)}</div>`;
-        $("rank-list").innerHTML = "";
-        $("challenges-box").innerHTML = "";
-        $("diag-pre").textContent = job.error;
-      }
-      return;
-    }
-
+  function renderDetailedResult(res) {
+    if (!res) return;
     if (res.builtAt) {
       updateBankStatusPill({ loaded: true, builtAt: res.builtAt, sourceKind: res.bankSource || "online" });
     }
 
     $("result-section").hidden = false;
     const v = res.verdict || { code: "error", severity: "error" };
+    const vTone = verdictTone(v.code, v.severity);
     const topLabel = v.topModelName || v.topModel || "—";
     const roundUsageStr = fmtUsageSummary(res.usage);
-    $("verdict-card").className = `verdict-card ${v.severity || ""}`;
+    const accDisplay = res.accountLabel || res.credentialLabel || res.accountPin || "";
+    $("verdict-card").className = `verdict-card ${vTone}`;
     $("verdict-card").innerHTML = `
       <div class="verdict-row">
-        <div class="verdict-title"><span class="dot ${v.severity || ""}"></span>${escapeHtml(t(`verdict_${v.code}`))}</div>
-        <span class="tag ${v.severity || ""}">${escapeHtml(fmtPct(v.probability))}</span>
+        <div class="verdict-title"><span class="dot ${vTone}"></span>${escapeHtml(t(`verdict_${v.code}`))}</div>
+        <span class="tag ${vTone}">${escapeHtml(fmtPct(v.probability))}</span>
       </div>
       <div class="verdict-meta">
         ${res.providerName ? `<span>${lang === "zh" ? "提供商" : "Provider"}: <code>${escapeHtml(res.providerName)}</code></span>` : ""}
+        ${accDisplay ? `<span>${lang === "zh" ? "账号/密钥" : "Account/Key"}: <code>${escapeHtml(accDisplay)}</code></span>` : ""}
+        ${res.routedAccount ? `<span>${lang === "zh" ? "网关实路由" : "Routed"}: <code>${escapeHtml(res.routedAccount)}</code></span>` : ""}
         <span>${lang === "zh" ? "声称" : "Claimed"}: <code>${escapeHtml(res.claimedDisplayName || res.claimedModel)}</code></span>
         <span>Top-1: <code>${escapeHtml(topLabel)}</code></span>
         <span>Decision: <code>${escapeHtml(res.analysis?.decision || "none")}</code></span>
         ${res.serviceTier ? `<span>Tier: <code>${escapeHtml(res.serviceTier)}</code></span>` : ""}
-        <span>${(res.durationMs / 1000).toFixed(1)}s</span>
+        <span>${((res.durationMs || 0) / 1000).toFixed(1)}s</span>
         ${roundUsageStr ? `<span><code>${escapeHtml(roundUsageStr)}</code></span>` : ""}
       </div>
       ${res.error ? `<div class="muted-note" style="margin-top:6px;color:var(--red)">${escapeHtml(res.error)}</div>` : ""}
@@ -1951,6 +2259,10 @@
       {
         builtAt: res.builtAt,
         bankSource: res.bankSource,
+        accountPin: res.accountPin || undefined,
+        accountLabel: res.accountLabel || undefined,
+        credentialLabel: res.credentialLabel || undefined,
+        routedAccount: res.routedAccount || undefined,
         decision: res.analysis?.decision ?? null,
         used_outputs: res.analysis?.used_outputs ?? 0,
         evidence: res.analysis?.evidence ?? null,
@@ -1964,15 +2276,141 @@
     );
   }
 
+  function renderManualBatchTable(job) {
+    const box = $("batch-progress-box");
+    if (!box) return;
+    if (!job?.batchMode || !Array.isArray(job.batchItems)) {
+      box.hidden = true;
+      return;
+    }
+    box.hidden = false;
+    const rowsHtml = job.batchItems
+      .map((it, idx) => {
+        const v = it.verdict;
+        const vTone = v?.code ? verdictTone(v.code, v.severity) : it.status === "error" ? "danger" : "";
+        const isSel = idx === selectedBatchResultIndex;
+        const showStatusTag = !v?.code && it.status !== "done";
+        const stCls =
+          it.status === "error" ? "danger" : it.status === "running" ? "info" : "";
+        const topName = it.analysis?.prediction_name || it.analysis?.prediction || "";
+        const prob = it.analysis?.probability != null ? fmtPct(it.analysis.probability) : "";
+        return `
+          <div class="batch-row ${isSel ? "selected" : ""}" data-batch-idx="${idx}">
+            <div class="batch-row-main">
+              <span class="dot ${vTone}"></span>
+              <strong style="${vTone === "danger" ? "color:var(--red)" : ""}">${escapeHtml(it.label || it.accountPin || `#${idx + 1}`)}</strong>
+              ${showStatusTag ? `<span class="tag ${stCls}">${escapeHtml(jobStatusLabel(it.status))}</span>` : ""}
+              ${v?.code ? `<span class="tag ${vTone}">${escapeHtml(t(`verdict_${v.code}`))}</span>` : ""}
+              ${it.error && !it.analysis ? `<span class="muted-note" style="color:var(--red)">${escapeHtml(String(it.error).slice(0, 90))}</span>` : ""}
+            </div>
+            <div class="batch-row-right">
+              ${topName ? `<code>${escapeHtml(topName)}</code>` : ""}
+              ${prob ? `<span>${escapeHtml(prob)}</span>` : ""}
+            </div>
+          </div>
+        `;
+      })
+      .join("");
+    box.innerHTML = `
+      <div class="manual-batch-head">
+        <strong>${lang === "zh" ? "批量多账号/多密钥检测" : "Multi-Account / Multi-Key Batch"} · ${job.completed || 0}/${job.total || job.batchItems.length}</strong>
+        <span class="muted-note">${lang === "zh" ? "点击任意已完成行查看详细排序与挑战题" : "Click any completed row to inspect details"}</span>
+      </div>
+      <div class="manual-batch-list">${rowsHtml}</div>
+    `;
+  }
+
+  $("batch-progress-box")?.addEventListener("click", (e) => {
+    const row = e.target.closest(".batch-row[data-batch-idx]");
+    if (!row || !currentManualJob?.batchMode) return;
+    const idx = Number(row.dataset.batchIdx);
+    const item = currentManualJob.batchItems?.[idx];
+    if (!item?.result) return;
+    selectedBatchResultIndex = idx;
+    renderManualBatchTable(currentManualJob);
+    renderDetailedResult(item.result);
+  });
+
+  function renderManualJob(job) {
+    if (!job) return;
+    currentManualJob = job;
+    const isRunning = job.status === "running";
+    $("btn-start").disabled = isRunning;
+    $("btn-start").textContent = isRunning ? t("detectingBtn") : t("startDetect");
+    $("btn-cancel").disabled = !isRunning;
+
+    const hint = $("run-hint");
+    if (isRunning) {
+      startElapsedTimer(job.startedAt);
+    } else {
+      stopElapsedTimer();
+      if (job.status === "cancelled") {
+        hint.className = "run-hint idle";
+        hint.textContent = t("cancelled");
+        hint.hidden = false;
+      } else {
+        hint.hidden = true;
+      }
+    }
+
+    $("progress-section").hidden = false;
+    const accTag = job.batchMode
+      ? `[${(job.currentIndex || 0) + 1}/${job.total || 0}: ${job.currentEntryLabel || ""}]`
+      : job.accountLabel || job.credentialLabel || job.accountPin || "";
+    const label = job.providerName
+      ? `${job.providerName}${accTag ? ` ${accTag}` : ""} · ${job.claimedDisplayName || job.claimedModel}`
+      : `${accTag ? `${accTag} · ` : ""}${job.claimedModel}`;
+    $("progress-meta").textContent = `${label} · ${job.api} · ${jobStatusLabel(job.status)}`;
+    renderSamples(job.samples || [], { allowRetry: Boolean(job.id) && !job.batchMode });
+
+    if (job.batchMode) {
+      if (selectedBatchResultIndex < 0 || !job.batchItems?.[selectedBatchResultIndex]?.result) {
+        const lastDoneIdx = [...(job.batchItems || [])]
+          .map((x, idx) => (x.result ? idx : -1))
+          .filter((idx) => idx >= 0)
+          .pop();
+        selectedBatchResultIndex = lastDoneIdx !== undefined ? lastDoneIdx : -1;
+      }
+      renderManualBatchTable(job);
+      const activeRes =
+        selectedBatchResultIndex >= 0 ? job.batchItems?.[selectedBatchResultIndex]?.result : job.result;
+      if (activeRes) {
+        renderDetailedResult(activeRes);
+      }
+      return;
+    }
+
+    if ($("batch-progress-box")) $("batch-progress-box").hidden = true;
+    const res = job.result;
+    if (!res) {
+      if (job.error && !isRunning) {
+        $("result-section").hidden = false;
+        $("verdict-card").className = "verdict-card error";
+        $("verdict-card").innerHTML = `<div class="verdict-title"><span class="dot error"></span>${escapeHtml(t("verdict_error"))}</div><div class="verdict-meta">${escapeHtml(job.error)}</div>`;
+        $("rank-list").innerHTML = "";
+        $("challenges-box").innerHTML = "";
+        $("diag-pre").textContent = job.error;
+      }
+      return;
+    }
+
+    renderDetailedResult(res);
+  }
+
   $("btn-copy-summary").addEventListener("click", async () => {
-    const res = currentManualJob?.result;
+    const res =
+      currentManualJob?.batchMode && selectedBatchResultIndex >= 0
+        ? currentManualJob.batchItems?.[selectedBatchResultIndex]?.result
+        : currentManualJob?.result;
     if (!res) return;
     const v = res.verdict || {};
     const langs = (res.samples || []).map((s) => s.language).filter(Boolean).join("/");
     const usageLine = fmtUsageSummary(res.usage);
+    const accDisplay = res.accountLabel || res.credentialLabel || res.accountPin || "";
     const lines = [
       `[Magpie Model Fingerprint] ${new Date().toISOString()}`,
       res.providerName ? `Provider: ${res.providerName} (${res.magpieModelId})` : `Endpoint: ${res.baseUrl} (${res.api})`,
+      accDisplay ? `Account/Key: ${accDisplay}` : "",
       `Claimed: ${res.claimedDisplayName || res.claimedModel}`,
       `Top-1: ${v.topModelName || v.topModel || "N/A"} (${fmtPct(v.probability)})`,
       `Verdict: ${v.code} (${v.reason || ""})`,
@@ -2135,13 +2573,149 @@
   });
 
   // --- Schedule & Targets ---
+  const PRESET_INTERVALS = ["6", "12", "24"];
+
+  function syncIntervalCustomVisibility(selectId, wrapId, { focusInputId = "" } = {}) {
+    const sel = $(selectId);
+    const wrap = $(wrapId);
+    if (!sel || !wrap) return;
+    const isCustom = sel.value === "custom";
+    wrap.hidden = !isCustom;
+    if (isCustom && focusInputId) {
+      const inp = $(focusInputId);
+      if (inp) {
+        setTimeout(() => {
+          inp.focus();
+          inp.select?.();
+        }, 0);
+      }
+    }
+  }
+
+  function refreshFollowDefaultOptionLabel() {
+    const opt = $("t-interval")?.querySelector('option[value=""]');
+    if (!opt) return;
+    opt.textContent =
+      lang === "zh"
+        ? `跟随默认周期 (${currentDefaultIntervalHours}h)`
+        : `Follow Default (${currentDefaultIntervalHours}h)`;
+  }
+
+  function renderScheduleEffectiveHint() {
+    const hint = $("sch-effective-hint");
+    const saveBtn = $("btn-save-schedule");
+    if (!hint || !savedScheduleSnapshot) return;
+
+    let draftInterval = null;
+    try {
+      draftInterval = readIntervalFromControl("sch-interval", "sch-interval-custom");
+    } catch {
+      draftInterval = NaN;
+    }
+    const isDirty =
+      Boolean($("sch-enabled").checked) !== Boolean(savedScheduleSnapshot.schedulerEnabled) ||
+      draftInterval !== Number(savedScheduleSnapshot.defaultIntervalHours) ||
+      Number($("sch-min-prob").value) !== Number(savedScheduleSnapshot.minProbability) ||
+      Boolean($("sch-auto-retry")?.checked ?? true) !== Boolean(savedScheduleSnapshot.autoRetryFailedSample);
+
+    if (saveBtn) {
+      saveBtn.classList.toggle("secondary", !isDirty);
+    }
+
+    const activeHrs = savedScheduleSnapshot.defaultIntervalHours;
+    const statusText = savedScheduleSnapshot.schedulerEnabled
+      ? lang === "zh"
+        ? `已开启自动轮询 · 当前生效默认周期：每 ${activeHrs} 小时`
+        : `Scheduler active · Effective default interval: every ${activeHrs}h`
+      : lang === "zh"
+        ? `自动轮询未开启 · 已保存默认周期：每 ${activeHrs} 小时`
+        : `Scheduler off · Saved default interval: every ${activeHrs}h`;
+    const dirtyHtml = isDirty
+      ? `<span class="dirty-pill">${
+          Number.isNaN(draftInterval)
+            ? escapeHtml(t("invalidIntervalHours"))
+            : lang === "zh"
+              ? `· 有未保存修改（点击「保存」生效）`
+              : `· Unsaved changes (click Save)`
+        }</span>`
+      : "";
+    hint.innerHTML = `<span>${escapeHtml(statusText)}</span>${dirtyHtml}`;
+  }
+
+  function applyIntervalToControl(selectId, inputId, wrapId, hours, { allowDefault = false } = {}) {
+    const sel = $(selectId);
+    const inp = $(inputId);
+    if (!sel) return;
+    if (allowDefault && (hours === null || hours === undefined || hours === "")) {
+      sel.value = "";
+    } else {
+      const str = String(hours ?? 12);
+      if (PRESET_INTERVALS.includes(str)) {
+        sel.value = str;
+      } else {
+        sel.value = "custom";
+        if (inp) inp.value = str;
+      }
+    }
+    syncIntervalCustomVisibility(selectId, wrapId);
+    sel.dispatchEvent(new Event("change", { bubbles: false }));
+  }
+
+  function readIntervalFromControl(selectId, inputId, { allowDefault = false } = {}) {
+    const val = $(selectId)?.value ?? "";
+    if (allowDefault && val === "") return null;
+    const hrs = val === "custom" ? Number($(inputId)?.value) : Number(val);
+    if (!Number.isFinite(hrs) || hrs < 0.5 || hrs > 720) {
+      throw new Error(t("invalidIntervalHours"));
+    }
+    return Math.round(hrs * 100) / 100;
+  }
+
+  $("sch-interval")?.addEventListener("change", (e) => {
+    syncIntervalCustomVisibility("sch-interval", "sch-interval-custom-wrap", {
+      focusInputId: e.isTrusted || e.bubbles ? "sch-interval-custom" : "",
+    });
+    renderScheduleEffectiveHint();
+  });
+  $("sch-interval-custom")?.addEventListener("input", renderScheduleEffectiveHint);
+  $("sch-interval-custom")?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      $("btn-save-schedule")?.click();
+    }
+  });
+  $("sch-enabled")?.addEventListener("change", renderScheduleEffectiveHint);
+  $("sch-min-prob")?.addEventListener("input", renderScheduleEffectiveHint);
+  $("sch-auto-retry")?.addEventListener("change", renderScheduleEffectiveHint);
+
+  $("t-interval")?.addEventListener("change", (e) => {
+    syncIntervalCustomVisibility("t-interval", "t-interval-custom-wrap", {
+      focusInputId: e.isTrusted || e.bubbles ? "t-interval-custom" : "",
+    });
+  });
+  $("t-interval-custom")?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      saveTarget();
+    }
+  });
+
   async function loadScheduleAndTargets() {
     try {
       const [sch, tgt] = await Promise.all([apiFetch("/api/schedule"), apiFetch("/api/targets")]);
       $("sch-enabled").checked = Boolean(sch.schedulerEnabled);
-      $("sch-interval").value = String(sch.defaultIntervalHours || 12);
+      currentDefaultIntervalHours = Number(sch.defaultIntervalHours || 12);
+      savedScheduleSnapshot = {
+        schedulerEnabled: Boolean(sch.schedulerEnabled),
+        defaultIntervalHours: currentDefaultIntervalHours,
+        minProbability: Number(sch.minProbability ?? 0.5),
+        autoRetryFailedSample: sch.autoRetryFailedSample !== false,
+      };
+      refreshFollowDefaultOptionLabel();
+      applyIntervalToControl("sch-interval", "sch-interval-custom", "sch-interval-custom-wrap", currentDefaultIntervalHours);
       $("sch-min-prob").value = String(sch.minProbability ?? 0.5);
       if ($("sch-auto-retry")) $("sch-auto-retry").checked = sch.autoRetryFailedSample !== false;
+      renderScheduleEffectiveHint();
       currentAutoJob = sch.autoJob;
       renderAutoJob(currentAutoJob);
       cachedTargets = tgt.targets || [];
@@ -2162,18 +2736,106 @@
       return;
     }
     box.hidden = false;
+    const headerStatus =
+      job.status === "running"
+        ? ` · <span class="tag info">${escapeHtml(jobStatusLabel("running"))}</span>`
+        : job.status === "cancelled"
+          ? ` · <span class="tag">${escapeHtml(jobStatusLabel("cancelled"))}</span>`
+          : "";
     box.innerHTML =
-      `<div><strong>Batch (${escapeHtml(job.status)})</strong> · ${job.completed}/${job.total} · ${escapeHtml(fmtTime(job.startedAt))}</div>` +
+      `<div><strong>${lang === "zh" ? "体检批次" : "Batch"}</strong>${headerStatus} · ${job.completed}/${job.total} · ${escapeHtml(fmtTime(job.startedAt))}</div>` +
       (job.items || [])
-        .map(
-          (it) =>
-            `<div style="margin-top:4px">• ${escapeHtml(it.alias)}: <span class="tag ${
-              it.status === "done" ? "ok" : it.status === "error" ? "danger" : ""
-            }">${escapeHtml(it.status)}</span> ${it.verdictCode ? escapeHtml(t(`verdict_${it.verdictCode}`)) : ""} ${
-              it.error ? `<span style="color:var(--red)">${escapeHtml(it.error)}</span>` : ""
-            }</div>`,
-        )
+        .map((it) => {
+          const vTone = it.verdictCode
+            ? verdictTone(it.verdictCode)
+            : it.status === "error"
+              ? "danger"
+              : "";
+          const isDanger = vTone === "danger";
+          const statusTagHtml =
+            it.verdictCode
+              ? `<span class="tag ${vTone}">${escapeHtml(t(`verdict_${it.verdictCode}`))}</span>`
+              : it.status === "error"
+                ? `<span class="tag danger">${escapeHtml(t("verdict_error"))}</span>`
+                : it.status !== "done"
+                  ? `<span class="tag ${it.status === "running" ? "info" : ""}">${escapeHtml(jobStatusLabel(it.status))}</span>`
+                  : "";
+          const predHtml =
+            isDanger && it.prediction
+              ? `<span class="muted-note" style="color:var(--red)">→ <code>${escapeHtml(it.prediction)}</code>${it.probability != null ? ` (${escapeHtml(fmtPct(it.probability))})` : ""}</span>`
+              : "";
+          return `<div class="auto-batch-row ${isDanger ? "is-danger" : ""}">
+            <span class="dot ${vTone}"></span>
+            <span class="auto-batch-alias">${escapeHtml(it.alias)}</span>
+            ${statusTagHtml}
+            ${predHtml}
+            ${it.error ? `<span style="color:var(--red)">${escapeHtml(it.error)}</span>` : ""}
+          </div>`;
+        })
         .join("");
+  }
+
+  function resolveTargetSubEntries(item) {
+    const accountRuns = item.accountRuns && typeof item.accountRuns === "object" ? item.accountRuns : {};
+    const entries = [];
+    const seenKeys = new Set();
+
+    if (item.sourceMode === "magpie" && (item.accountMode === "all_enabled" || item.accountMode === "specific")) {
+      const prov = (catalog.providers || []).find((p) => p.id === item.providerId);
+      const provAccounts = Array.isArray(prov?.accounts) ? prov.accounts : [];
+      if (item.accountMode === "all_enabled") {
+        const list = item.includeDisabledAccounts ? provAccounts : provAccounts.filter((a) => a.on);
+        for (const acc of list) {
+          seenKeys.add(acc.pin);
+          entries.push({
+            key: acc.pin,
+            label: acc.label || acc.pin,
+            plan: acc.plan || (acc.kind === "key" ? "Key" : ""),
+            preferred: acc.preferred,
+            enabled: acc.on,
+            run: accountRuns[acc.pin] || null,
+          });
+        }
+      } else {
+        for (const pin of item.accountPins || []) {
+          seenKeys.add(pin);
+          const matched = provAccounts.find((a) => a.pin === pin);
+          entries.push({
+            key: pin,
+            label: matched?.label || item.accountLabels?.[pin] || pin,
+            plan: matched?.plan || (matched?.kind === "key" ? "Key" : ""),
+            preferred: Boolean(matched?.preferred),
+            enabled: matched ? matched.on : true,
+            run: accountRuns[pin] || null,
+          });
+        }
+      }
+    } else if (item.sourceMode === "external" && item.credentialMode === "multi" && Array.isArray(item.credentials)) {
+      for (const cred of item.credentials) {
+        seenKeys.add(cred.id);
+        entries.push({
+          key: cred.id,
+          label: cred.label || cred.id,
+          plan: cred.auth?.type === "env" ? `ENV:${cred.auth.envVar}` : "DPAPI",
+          preferred: false,
+          enabled: cred.enabled !== false,
+          run: accountRuns[cred.id] || null,
+        });
+      }
+    }
+
+    for (const [k, run] of Object.entries(accountRuns)) {
+      if (seenKeys.has(k)) continue;
+      entries.push({
+        key: k,
+        label: item.accountLabels?.[k] || k,
+        plan: "",
+        preferred: false,
+        enabled: true,
+        run,
+      });
+    }
+    return entries;
   }
 
   function renderTargets() {
@@ -2188,16 +2850,84 @@
         const authLabel =
           item.sourceMode === "magpie" || item.auth?.type === "magpie"
             ? t("magpieAuthTag")
-            : item.auth?.type === "env"
-              ? `ENV:${item.auth.envVar}`
-              : "DPAPI";
+            : item.credentialMode === "multi"
+              ? lang === "zh"
+                ? `多密钥 (${(item.credentials || []).length})`
+                : `Multi-Key (${(item.credentials || []).length})`
+              : item.auth?.type === "env"
+                ? `ENV:${item.auth.envVar}`
+                : "DPAPI";
+        const scopeTag =
+          item.sourceMode === "magpie" && item.accountMode === "all_enabled"
+            ? `<span class="tag info">${escapeHtml(item.includeDisabledAccounts ? (lang === "zh" ? "全部账号" : "All Accounts") : t("accScopeAll"))}</span>`
+            : item.sourceMode === "magpie" && item.accountMode === "specific"
+              ? `<span class="tag info">${lang === "zh" ? `指定 ${(item.accountPins || []).length} 账号` : `${(item.accountPins || []).length} Accounts`}</span>`
+              : "";
+        const strategyTag =
+          item.sampleStrategy && item.sampleStrategy !== "standard_3"
+            ? `<span class="tag">${escapeHtml(t(`strategy_${item.sampleStrategy}`))}</span>`
+            : "";
         const last = item.lastRun;
+        const subEntries = resolveTargetSubEntries(item);
+        let subHtml = "";
+        if (subEntries.length > 0) {
+          let okCount = 0;
+          let warnCount = 0;
+          let errCount = 0;
+          for (const se of subEntries) {
+            const vc = se.run?.lastVerdict;
+            if (vc === "match") okCount += 1;
+            else if (vc === "family_mismatch" || vc === "mismatch" || vc === "not_model") warnCount += 1;
+            else if (vc === "error" || se.run?.lastStatus === "error") errCount += 1;
+          }
+          const summaryParts = [
+            lang === "zh" ? `${subEntries.length} 个账号/密钥` : `${subEntries.length} accounts/keys`,
+          ];
+          if (okCount) summaryParts.push(lang === "zh" ? `${okCount} 正常` : `${okCount} ok`);
+          if (warnCount) summaryParts.push(lang === "zh" ? `${warnCount} 异常` : `${warnCount} anomaly`);
+          if (errCount) summaryParts.push(lang === "zh" ? `${errCount} 报错` : `${errCount} error`);
+
+          const rowsHtml = subEntries
+            .map((se) => {
+              const vc = se.run?.lastVerdict;
+              const vCls = vc ? verdictTone(vc) : se.run?.lastStatus === "error" ? "danger" : "";
+              return `
+                <div class="target-sub-row">
+                  <div class="target-sub-info">
+                    <strong style="${vCls === "danger" ? "color:var(--red)" : ""}">${escapeHtml(se.label)}</strong>
+                    ${se.preferred ? `<span class="tag info">${lang === "zh" ? "首选" : "Primary"}</span>` : ""}
+                    ${se.plan ? `<span class="tag">${escapeHtml(se.plan)}</span>` : ""}
+                    ${!se.enabled ? `<span class="tag">${lang === "zh" ? "未启用" : "OFF"}</span>` : ""}
+                    ${vc ? `<span class="tag ${vCls}">${escapeHtml(t(`verdict_${vc}`))}</span>` : `<span class="muted-note">${lang === "zh" ? "未运行" : "Never"}</span>`}
+                    ${se.run?.lastProbability != null ? `<span class="muted-note">${escapeHtml(fmtPct(se.run.lastProbability))}</span>` : ""}
+                    ${se.run?.lastRunAt ? `<span class="muted-note">${escapeHtml(fmtTime(se.run.lastRunAt))}</span>` : ""}
+                    ${se.run?.lastError && !se.run?.lastPrediction ? `<span class="muted-note" style="color:var(--red)">${escapeHtml(String(se.run.lastError).slice(0, 60))}</span>` : ""}
+                  </div>
+                  <div class="heading-right">
+                    <button class="secondary small" type="button" data-action="run-account" data-id="${escapeHtml(item.id)}" data-akey="${escapeHtml(se.key)}">${lang === "zh" ? "测此号" : "Run"}</button>
+                    <button class="secondary small" type="button" data-action="history-account" data-id="${escapeHtml(item.id)}" data-akey="${escapeHtml(se.key)}" data-alabel="${escapeHtml(se.label)}">${lang === "zh" ? "历史" : "History"}</button>
+                  </div>
+                </div>
+              `;
+            })
+            .join("");
+
+          subHtml = `
+            <details class="target-sub-details">
+              <summary>${escapeHtml(summaryParts.join(" · "))}</summary>
+              <div class="target-sub-list">${rowsHtml}</div>
+            </details>
+          `;
+        }
+
         return `
           <div class="row-item">
             <div class="row-top">
               <div class="row-title">
                 <span>${escapeHtml(item.alias)}</span>
                 <span class="tag ${item.sourceMode === "magpie" ? "info" : ""}">${escapeHtml(authLabel)}</span>
+                ${scopeTag}
+                ${strategyTag}
                 <span class="tag">${escapeHtml(item.api)}</span>
                 <span class="tag ${item.enabled ? "ok" : ""}">${item.enabled ? "ON" : "OFF"}</span>
               </div>
@@ -2209,12 +2939,31 @@
             </div>
             <div class="row-meta">
               <span><code>${escapeHtml(item.magpieModelId || item.model)}</code></span>
-              <span>${item.intervalHours}h</span>
+              <span>${
+                item.intervalHours != null
+                  ? lang === "zh"
+                    ? `独立 ${item.intervalHours}h`
+                    : `${item.intervalHours}h`
+                  : lang === "zh"
+                    ? `默认 (${currentDefaultIntervalHours}h)`
+                    : `Default (${currentDefaultIntervalHours}h)`
+              }</span>
               ${item.serviceTier ? `<span>tier:${escapeHtml(item.serviceTier)}</span>` : ""}
               ${item.parallel && item.parallel < 3 ? `<span>×${item.parallel}</span>` : ""}
               ${item.timeout && item.timeout !== 120 ? `<span>${item.timeout}s</span>` : ""}
-              ${last ? `<span>${escapeHtml(fmtTime(last.lastRunAt))} · ${escapeHtml(last.lastVerdict || last.lastStatus || "")}</span>` : ""}
+              ${
+                last
+                  ? `<span>${escapeHtml(fmtTime(last.lastRunAt))}${
+                      last.lastVerdict
+                        ? ` <span class="tag ${verdictTone(last.lastVerdict)}">${escapeHtml(t(`verdict_${last.lastVerdict}`))}</span>`
+                        : last.lastStatus === "error"
+                          ? ` <span class="tag danger">${escapeHtml(t("verdict_error"))}</span>`
+                          : ""
+                    }</span>`
+                  : ""
+              }
             </div>
+            ${subHtml}
           </div>
         `;
       })
@@ -2224,7 +2973,7 @@
   $("targets-list").addEventListener("click", async (e) => {
     const btn = e.target.closest("button[data-action]");
     if (!btn) return;
-    const { action, id } = btn.dataset;
+    const { action, id, akey, alabel } = btn.dataset;
     const item = cachedTargets.find((x) => x.id === id);
     if (!item) return;
     if (action === "run") {
@@ -2233,6 +2982,18 @@
       } catch (err) {
         showMsg(err.message, "danger");
       }
+    } else if (action === "run-account" && akey) {
+      try {
+        await apiFetch("/api/schedule/run-all", {
+          method: "POST",
+          body: { targetId: id, accountKey: akey },
+        });
+      } catch (err) {
+        showMsg(err.message, "danger");
+      }
+    } else if (action === "history-account" && akey) {
+      historyAccountFilter = { key: akey, label: alabel || akey };
+      switchTab("history");
     } else if (action === "edit") {
       openTargetDialog(item);
     } else if (action === "del") {
@@ -2247,15 +3008,26 @@
 
   $("btn-save-schedule").addEventListener("click", async () => {
     try {
-      await apiFetch("/api/schedule", {
+      const defaultIntervalHours = readIntervalFromControl("sch-interval", "sch-interval-custom");
+      const saved = await apiFetch("/api/schedule", {
         method: "PUT",
         body: {
           schedulerEnabled: $("sch-enabled").checked,
-          defaultIntervalHours: Number($("sch-interval").value),
+          defaultIntervalHours,
           minProbability: Number($("sch-min-prob").value),
           autoRetryFailedSample: Boolean($("sch-auto-retry")?.checked ?? true),
         },
       });
+      currentDefaultIntervalHours = Number(saved.defaultIntervalHours || defaultIntervalHours);
+      savedScheduleSnapshot = {
+        schedulerEnabled: Boolean(saved.schedulerEnabled),
+        defaultIntervalHours: currentDefaultIntervalHours,
+        minProbability: Number(saved.minProbability ?? 0.5),
+        autoRetryFailedSample: saved.autoRetryFailedSample !== false,
+      };
+      refreshFollowDefaultOptionLabel();
+      renderScheduleEffectiveHint();
+      renderTargets();
       showMsg(t("savedSchedule"));
     } catch (err) {
       showMsg(err.message, "danger");
@@ -2293,6 +3065,179 @@
     if (btn) setTargetDialogMode(btn.dataset.tmode);
   });
 
+  function setTargetAccountMode(mode) {
+    targetAccountMode = ["default", "all_enabled", "specific"].includes(mode) ? mode : "default";
+    $("t-acc-mode-seg")?.querySelectorAll("button").forEach((b) => {
+      b.setAttribute("aria-selected", String(b.dataset.tamode === targetAccountMode));
+    });
+    if ($("t-acc-all-opts")) $("t-acc-all-opts").hidden = targetAccountMode !== "all_enabled";
+    if ($("t-acc-specific-opts")) $("t-acc-specific-opts").hidden = targetAccountMode !== "specific";
+  }
+
+  $("t-acc-mode-seg")?.addEventListener("click", (e) => {
+    const btn = e.target.closest("button[data-tamode]");
+    if (btn) setTargetAccountMode(btn.dataset.tamode);
+  });
+
+  function renderTargetAccountControls(preservePins = false) {
+    const prov = (catalog.providers || []).find((p) => p.id === $("t-provider").value);
+    const wrap = $("t-magpie-account-wrap");
+    if (!wrap) return;
+    const accounts = !prov || prov.isGroup ? [] : Array.isArray(prov.accounts) ? prov.accounts : [];
+    wrap.hidden = Boolean(prov?.isGroup);
+    const enabledCount = accounts.filter((a) => a.on).length;
+    if (!preservePins) {
+      targetSelectedPins = new Set((enabledCount > 0 ? accounts.filter((a) => a.on) : accounts).map((a) => a.pin));
+    }
+    const summaryEl = $("t-acc-all-summary");
+    if (summaryEl) {
+      const incDis = Boolean($("t-acc-include-disabled")?.checked);
+      const count = incDis ? accounts.length : enabledCount;
+      summaryEl.textContent =
+        accounts.length === 0
+          ? lang === "zh"
+            ? "未检测到独立账号列表，将按默认路由执行。"
+            : "No per-account list exposed; will use default routing."
+          : lang === "zh"
+            ? `当前将自动轮询 ${count} 个账号/密钥（共 ${accounts.length} 个），Magpie 增删账号时自动同步。`
+            : `Will auto-poll ${count} of ${accounts.length} accounts/keys, syncing automatically with Magpie.`;
+    }
+    const listEl = $("t-acc-checklist");
+    if (listEl) {
+      listEl.innerHTML = renderAccountChecklistHtml(accounts, targetSelectedPins, "t-acc-pin");
+    }
+    const noteEl = $("t-acc-selected-note");
+    if (noteEl) {
+      const n = accounts.filter((a) => targetSelectedPins.has(a.pin)).length;
+      noteEl.textContent = lang === "zh" ? `已选 ${n}/${accounts.length}` : `${n}/${accounts.length} selected`;
+    }
+    setTargetAccountMode(targetAccountMode);
+  }
+
+  $("t-acc-include-disabled")?.addEventListener("change", () => renderTargetAccountControls(true));
+  $("t-acc-checklist")?.addEventListener("change", (e) => {
+    const cb = e.target.closest('input[type="checkbox"]');
+    if (!cb) return;
+    if (cb.checked) targetSelectedPins.add(cb.value);
+    else targetSelectedPins.delete(cb.value);
+    renderTargetAccountControls(true);
+  });
+  $("btn-t-acc-enabled")?.addEventListener("click", () => {
+    const prov = (catalog.providers || []).find((p) => p.id === $("t-provider").value);
+    targetSelectedPins = new Set((prov?.accounts || []).filter((a) => a.on).map((a) => a.pin));
+    renderTargetAccountControls(true);
+  });
+  $("btn-t-acc-all")?.addEventListener("click", () => {
+    const prov = (catalog.providers || []).find((p) => p.id === $("t-provider").value);
+    targetSelectedPins = new Set((prov?.accounts || []).map((a) => a.pin));
+    renderTargetAccountControls(true);
+  });
+  $("btn-t-acc-none")?.addEventListener("click", () => {
+    targetSelectedPins = new Set();
+    renderTargetAccountControls(true);
+  });
+
+  function setTargetCredMode(mode) {
+    targetCredMode = mode === "multi" ? "multi" : "single";
+    $("t-cred-mode-seg")?.querySelectorAll("button").forEach((b) => {
+      b.setAttribute("aria-selected", String(b.dataset.tcmode === targetCredMode));
+    });
+    if ($("t-single-cred-wrap")) $("t-single-cred-wrap").hidden = targetCredMode !== "single";
+    if ($("t-multi-cred-wrap")) $("t-multi-cred-wrap").hidden = targetCredMode !== "multi";
+    if (targetCredMode === "multi" && targetCredDrafts.length === 0) {
+      targetCredDrafts.push({
+        id: "",
+        label: "Key #1",
+        enabled: true,
+        authType: "env",
+        envVar: "",
+        apiKey: "",
+        configured: false,
+      });
+      renderTargetCredPool();
+    }
+  }
+
+  $("t-cred-mode-seg")?.addEventListener("click", (e) => {
+    const btn = e.target.closest("button[data-tcmode]");
+    if (btn) setTargetCredMode(btn.dataset.tcmode);
+  });
+
+  function renderTargetCredPool() {
+    const box = $("t-creds-list");
+    if (!box) return;
+    box.innerHTML = targetCredDrafts
+      .map(
+        (c, idx) => `
+        <div class="cred-pool-row" data-cidx="${idx}">
+          <div class="cred-pool-top">
+            <input type="checkbox" class="cred-enabled" ${c.enabled !== false ? "checked" : ""} title="${lang === "zh" ? "启用此密钥" : "Enable key"}">
+            <input type="text" class="cred-label" value="${escapeHtml(c.label || "")}" placeholder="${lang === "zh" ? `密钥 #${idx + 1} 备注` : `Key #${idx + 1} label`}">
+            <button type="button" class="secondary small cred-remove" data-cidx="${idx}">×</button>
+          </div>
+          <div class="cred-pool-bottom">
+            <select class="cred-auth-type">
+              <option value="env" ${c.authType !== "dpapi" ? "selected" : ""}>ENV</option>
+              <option value="dpapi" ${c.authType === "dpapi" ? "selected" : ""} ${!dpapiSupported ? "disabled" : ""}>DPAPI</option>
+            </select>
+            ${
+              c.authType === "dpapi"
+                ? `<input type="password" class="cred-apikey" value="${escapeHtml(c.apiKey || "")}" placeholder="${c.configured ? (lang === "zh" ? "留空保留已存密钥" : "Leave blank to keep saved") : "sk-..."}" autocomplete="off">`
+                : `<input type="text" class="cred-envvar" value="${escapeHtml(c.envVar || "")}" placeholder="API_KEY_ENV_VAR" spellcheck="false">`
+            }
+          </div>
+        </div>
+      `,
+      )
+      .join("");
+  }
+
+  $("t-creds-list")?.addEventListener("input", (e) => {
+    const row = e.target.closest(".cred-pool-row[data-cidx]");
+    if (!row) return;
+    const idx = Number(row.dataset.cidx);
+    const c = targetCredDrafts[idx];
+    if (!c) return;
+    if (e.target.classList.contains("cred-label")) c.label = e.target.value;
+    else if (e.target.classList.contains("cred-envvar")) c.envVar = e.target.value;
+    else if (e.target.classList.contains("cred-apikey")) c.apiKey = e.target.value;
+  });
+
+  $("t-creds-list")?.addEventListener("change", (e) => {
+    const row = e.target.closest(".cred-pool-row[data-cidx]");
+    if (!row) return;
+    const idx = Number(row.dataset.cidx);
+    const c = targetCredDrafts[idx];
+    if (!c) return;
+    if (e.target.classList.contains("cred-enabled")) {
+      c.enabled = e.target.checked;
+    } else if (e.target.classList.contains("cred-auth-type")) {
+      c.authType = e.target.value === "dpapi" ? "dpapi" : "env";
+      renderTargetCredPool();
+    }
+  });
+
+  $("t-creds-list")?.addEventListener("click", (e) => {
+    const btn = e.target.closest("button.cred-remove");
+    if (!btn) return;
+    const idx = Number(btn.dataset.cidx);
+    targetCredDrafts.splice(idx, 1);
+    renderTargetCredPool();
+  });
+
+  $("btn-add-cred-row")?.addEventListener("click", () => {
+    targetCredDrafts.push({
+      id: "",
+      label: `Key #${targetCredDrafts.length + 1}`,
+      enabled: true,
+      authType: "env",
+      envVar: "",
+      apiKey: "",
+      configured: false,
+    });
+    renderTargetCredPool();
+  });
+
   function populateTargetProviderSelect(preferPid = "", preferModelId = "") {
     const provSel = $("t-provider");
     const provs = catalog.providers || [];
@@ -2306,6 +3251,7 @@
       provSel.value = preferPid;
     }
     populateTargetModelSelect(preferModelId);
+    renderTargetAccountControls(false);
   }
 
   function populateTargetModelSelect(preferModelId = "") {
@@ -2324,7 +3270,10 @@
     }
   }
 
-  $("t-provider").addEventListener("change", () => populateTargetModelSelect());
+  $("t-provider").addEventListener("change", () => {
+    populateTargetModelSelect();
+    renderTargetAccountControls(false);
+  });
   $("t-magpie-model").addEventListener("change", () => {
     const prov = (catalog.providers || []).find((p) => p.id === $("t-provider").value);
     const chosen = prov?.models.find((m) => m.id === $("t-magpie-model").value);
@@ -2343,12 +3292,24 @@
     closeAllCustomSelects();
     $("target-error").hidden = true;
     $("t-id").value = item?.id || "";
-    $("target-dialog-title").textContent = item
+    $("target-dialog-title").textContent = item?.id
       ? `${lang === "zh" ? "编辑" : "Edit"}: ${item.alias}`
       : t("addTarget");
     const mode = forceMode || item?.sourceMode || (catalog.providers.length ? "magpie" : "external");
     setTargetDialogMode(mode);
     populateTargetProviderSelect(item?.providerId || "", item?.magpieModelId || "");
+    targetAccountMode = item?.accountMode || "default";
+    if ($("t-acc-include-disabled")) {
+      $("t-acc-include-disabled").checked = Boolean(item?.includeDisabledAccounts);
+    }
+    if (Array.isArray(item?.accountPins) && item.accountPins.length > 0) {
+      targetSelectedPins = new Set(item.accountPins);
+      renderTargetAccountControls(true);
+    } else {
+      renderTargetAccountControls(false);
+    }
+    setTargetAccountMode(targetAccountMode);
+
     $("t-alias").value = item?.alias || "";
     $("t-baseurl").value = item?.baseUrl || "";
     $("t-model").value = item?.model || "";
@@ -2357,12 +3318,33 @@
     if ($("t-service-tier")) $("t-service-tier").value = item?.serviceTier || "";
     if ($("t-parallel")) $("t-parallel").value = String(item?.parallel || 3);
     if ($("t-timeout")) $("t-timeout").value = String(item?.timeout || 120);
-    $("t-interval").value = String(item?.intervalHours || 12);
+    refreshFollowDefaultOptionLabel();
+    applyIntervalToControl("t-interval", "t-interval-custom", "t-interval-custom-wrap", item ? item.intervalHours : null, {
+      allowDefault: true,
+    });
+    if ($("t-sample-strategy")) $("t-sample-strategy").value = item?.sampleStrategy || "standard_3";
     $("t-enabled").checked = item ? Boolean(item.enabled) : true;
     $("t-auth-type").value = item?.auth?.type === "dpapi" && dpapiSupported ? "dpapi" : "env";
     $("t-env-var").value = item?.auth?.envVar || "";
     $("t-api-key").value = "";
     syncTargetAuthFields();
+
+    if (item?.credentialMode === "multi" && Array.isArray(item.credentials) && item.credentials.length > 0) {
+      targetCredDrafts = item.credentials.map((c) => ({
+        id: c.id || "",
+        label: c.label || "",
+        enabled: c.enabled !== false,
+        authType: c.auth?.type === "dpapi" ? "dpapi" : "env",
+        envVar: c.auth?.envVar || "",
+        apiKey: "",
+        configured: Boolean(c.auth?.configured),
+      }));
+      setTargetCredMode("multi");
+      renderTargetCredPool();
+    } else {
+      targetCredDrafts = [];
+      setTargetCredMode("single");
+    }
     $("target-dialog").showModal();
   }
 
@@ -2373,12 +3355,34 @@
   async function saveTarget() {
     $("target-error").hidden = true;
     const id = $("t-id").value;
+    let intervalHours;
+    try {
+      intervalHours = readIntervalFromControl("t-interval", "t-interval-custom", { allowDefault: true });
+    } catch (err) {
+      $("target-error").textContent = err.message;
+      $("target-error").hidden = false;
+      return;
+    }
     let payload;
     if (targetDialogMode === "magpie") {
       const prov = (catalog.providers || []).find((p) => p.id === $("t-provider").value);
       const mod = prov?.models.find((m) => m.id === $("t-magpie-model").value);
       if (!prov || !mod) {
         $("target-error").textContent = t("noProviders");
+        $("target-error").hidden = false;
+        return;
+      }
+      const accounts = Array.isArray(prov.accounts) ? prov.accounts : [];
+      const accountLabels = {};
+      for (const a of accounts) {
+        if (a.pin && a.label) accountLabels[a.pin] = a.label;
+      }
+      const selectedPins =
+        targetAccountMode === "specific"
+          ? accounts.filter((a) => targetSelectedPins.has(a.pin)).map((a) => a.pin)
+          : [];
+      if (targetAccountMode === "specific" && selectedPins.length === 0) {
+        $("target-error").textContent = t("needSelectAccounts");
         $("target-error").hidden = false;
         return;
       }
@@ -2389,13 +3393,18 @@
         magpieModelId: mod.id,
         model: mod.rawModel,
         claimedDisplayName: mod.displayName,
+        accountMode: targetAccountMode,
+        includeDisabledAccounts: Boolean($("t-acc-include-disabled")?.checked),
+        accountPins: selectedPins,
+        accountLabels,
+        sampleStrategy: $("t-sample-strategy")?.value || "standard_3",
         alias: $("t-alias").value.trim() || `${prov.name} · ${mod.displayName}`,
         api: $("t-api").value,
         effort: $("t-effort").value,
         serviceTier: $("t-service-tier")?.value || "",
         parallel: Number($("t-parallel")?.value || 3),
         timeout: Number($("t-timeout")?.value || 120),
-        intervalHours: Number($("t-interval").value),
+        intervalHours,
         enabled: $("t-enabled").checked,
       };
     } else {
@@ -2408,15 +3417,29 @@
         api: $("t-api").value,
         effort: $("t-effort").value,
         serviceTier: $("t-service-tier")?.value || "",
+        sampleStrategy: $("t-sample-strategy")?.value || "standard_3",
         parallel: Number($("t-parallel")?.value || 3),
         timeout: Number($("t-timeout")?.value || 120),
-        intervalHours: Number($("t-interval").value),
+        intervalHours,
         enabled: $("t-enabled").checked,
-        auth:
+        credentialMode: targetCredMode,
+      };
+      if (targetCredMode === "multi") {
+        payload.credentials = targetCredDrafts.map((c) => ({
+          id: c.id || undefined,
+          label: c.label,
+          enabled: c.enabled !== false,
+          auth:
+            c.authType === "dpapi"
+              ? { type: "dpapi", apiKey: c.apiKey || undefined }
+              : { type: "env", envVar: c.envVar },
+        }));
+      } else {
+        payload.auth =
           authType === "env"
             ? { type: "env", envVar: $("t-env-var").value }
-            : { type: "dpapi", apiKey: $("t-api-key").value || undefined },
-      };
+            : { type: "dpapi", apiKey: $("t-api-key").value || undefined };
+      }
     }
     try {
       if (id) {
@@ -2436,11 +3459,29 @@
   $("btn-save-target").addEventListener("click", saveTarget);
 
   // --- History ---
+  function syncHistoryAccountFilterChip() {
+    const chip = $("hist-account-filter-chip");
+    const txt = $("hist-account-filter-text");
+    if (!chip || !txt) return;
+    if (historyAccountFilter.key) {
+      chip.hidden = false;
+      txt.textContent = `${lang === "zh" ? "账号" : "Account"}: ${historyAccountFilter.label || historyAccountFilter.key}`;
+    } else {
+      chip.hidden = true;
+    }
+  }
+
+  $("btn-clear-hist-account")?.addEventListener("click", () => {
+    historyAccountFilter = { key: "", label: "" };
+    loadHistory();
+  });
+
   async function loadHistory() {
+    syncHistoryAccountFilterChip();
     try {
-      const data = await apiFetch(
-        `/api/history?limit=100&source=${encodeURIComponent(historySourceFilter)}`,
-      );
+      const qs = new URLSearchParams({ limit: "100", source: historySourceFilter });
+      if (historyAccountFilter.key) qs.set("accountKey", historyAccountFilter.key);
+      const data = await apiFetch(`/api/history?${qs.toString()}`);
       renderHistory(data.items || []);
     } catch (err) {
       showMsg(err.message, "danger");
@@ -2456,6 +3497,7 @@
     list.innerHTML = items
       .map((rec) => {
         const v = rec.verdict || { code: "error", severity: "error" };
+        const vTone = verdictTone(v.code, v.severity);
         const prev = rec.previous;
         const diffTag = !prev
           ? ""
@@ -2464,14 +3506,23 @@
             : `<span class="tag warn">${lang === "zh" ? "较上次变化" : "Changed"}: ${escapeHtml(prev.predictionName || prev.verdictCode || "?")} → ${escapeHtml(rec.analysis?.prediction_name || v.code)}</span>`;
         const langs = (rec.samples || []).map((s) => s.language).filter(Boolean);
         const histUsage = fmtUsageSummary(rec.usage);
+        const recAccDisplay = rec.accountLabel || rec.credentialLabel || rec.accountPin || "";
+        const stageTag =
+          rec.adaptiveStage === "fast_pass"
+            ? `<span class="tag ok">${lang === "zh" ? "1轮通过" : "Fast-Pass"}</span>`
+            : rec.adaptiveStage === "escalated_3"
+              ? `<span class="tag warn">${lang === "zh" ? "补测3轮" : "Escalated-3"}</span>`
+              : "";
         return `
           <div class="row-item">
             <div class="row-top">
               <div class="row-title">
-                <span class="dot ${v.severity || ""}"></span>
-                <strong>${escapeHtml(rec.targetAlias || rec.claimedDisplayName || rec.claimedModel)}</strong>
-                <span class="tag ${v.severity || ""}">${escapeHtml(t(`verdict_${v.code}`))}</span>
+                <span class="dot ${vTone}"></span>
+                <strong style="${vTone === "danger" ? "color:var(--red)" : ""}">${escapeHtml(rec.targetAlias || rec.claimedDisplayName || rec.claimedModel)}</strong>
+                <span class="tag ${vTone}">${escapeHtml(t(`verdict_${v.code}`))}</span>
                 ${rec.providerName ? `<span class="tag info">${escapeHtml(rec.providerName)}</span>` : ""}
+                ${recAccDisplay ? `<span class="tag">${escapeHtml(recAccDisplay)}</span>` : ""}
+                ${stageTag}
                 <span class="tag">${escapeHtml(rec.source)}</span>
                 ${diffTag}
               </div>
@@ -2599,6 +3650,7 @@
       updateAnomalyBadge(payload.unreadAnomalies);
     } else if (
       eventName === "manual_started" ||
+      eventName === "manual_batch_update" ||
       eventName === "manual_done" ||
       eventName === "manual_error" ||
       eventName === "manual_cancelled"
@@ -2611,7 +3663,7 @@
     } else if (eventName === "sample") {
       if (payload.source === "manual" && currentManualJob && currentManualJob.id === payload.jobId) {
         currentManualJob.samples[payload.index] = payload.sample;
-        renderSamples(currentManualJob.samples, { allowRetry: Boolean(currentManualJob.id) });
+        renderSamples(currentManualJob.samples, { allowRetry: Boolean(currentManualJob.id) && !currentManualJob.batchMode });
       }
     } else if (eventName === "auto_update") {
       renderAutoJob(payload);

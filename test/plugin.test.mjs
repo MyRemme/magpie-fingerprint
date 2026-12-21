@@ -1810,3 +1810,1014 @@ describe("reference bank coverage, serviceTier, async DPAPI, scheduler & webhook
     scheduler.stop();
   });
 });
+
+describe("multi-account & multi-key detection, scheduling, adaptive sampling & isolation", () => {
+  test("parseMagpieCatalog attaches sorted accounts/keys without leaking unknown secrets and handles 404 gracefully", async () => {
+    const models = [
+      {
+        id: "chatgpt/gpt-6.3-astra",
+        display_name: "GPT 6.3 Astra",
+        magpie_label: "GPT 6.3 Astra · ChatGPT",
+        owned_by: "chatgpt",
+        native_endpoints: ["/v1/responses"],
+      },
+    ];
+    const accounts = [
+      {
+        provider: "chatgpt",
+        providerName: "ChatGPT",
+        id: "free-1",
+        pin: "chatgpt/free-1",
+        kind: "account",
+        label: "b-free@example.com",
+        on: false,
+        plan: "ChatGPT Free",
+        secretToken: "must-never-appear",
+      },
+      {
+        provider: "chatgpt",
+        providerName: "ChatGPT",
+        id: "team-2",
+        kind: "account",
+        label: "z-team@example.com",
+        on: true,
+        plan: "ChatGPT Team",
+      },
+      {
+        provider: "chatgpt",
+        providerName: "ChatGPT",
+        id: "team-1",
+        pin: "chatgpt/team-1",
+        kind: "account",
+        label: "a-primary@example.com",
+        on: true,
+        preferred: true,
+        plan: "ChatGPT Team",
+      },
+    ];
+
+    const cat = await fetchMagpieCatalog({
+      gatewayUrl: "http://127.0.0.1:3425",
+      fetchImpl: async (url) => {
+        if (String(url).includes("/v1/magpie/accounts")) {
+          return Response.json({ object: "list", data: accounts });
+        }
+        return Response.json({ object: "list", data: models });
+      },
+    });
+    expect(cat.accountsAvailable).toBe(true);
+    const chatgpt = cat.providers.find((p) => p.id === "chatgpt");
+    expect(chatgpt.accounts.length).toBe(3);
+    // Preferred first, then enabled, then disabled
+    expect(chatgpt.accounts.map((a) => a.pin)).toEqual([
+      "chatgpt/team-1",
+      "chatgpt/team-2",
+      "chatgpt/free-1",
+    ]);
+    expect(chatgpt.accounts[0].preferred).toBe(true);
+    expect(chatgpt.accounts[1].pin).toBe("chatgpt/team-2"); // auto fallback pin
+    expect(chatgpt.accounts[2].on).toBe(false);
+    expect(JSON.stringify(chatgpt.accounts)).not.toContain("must-never-appear");
+
+    // Older Magpie without /v1/magpie/accounts (404)
+    const fallbackCat = await fetchMagpieCatalog({
+      gatewayUrl: "http://127.0.0.1:3425",
+      fetchImpl: async (url) => {
+        if (String(url).includes("/v1/magpie/accounts")) {
+          return new Response("Not Found", { status: 404 });
+        }
+        return Response.json({ object: "list", data: models });
+      },
+    });
+    expect(fallbackCat.accountsAvailable).toBe(false);
+    expect(fallbackCat.providers.find((p) => p.id === "chatgpt").accounts).toEqual([]);
+  });
+
+  test("withCleanStreamDrain injects X-Magpie-Account strictly per-origin & isolates concurrent contexts; probeProtocol forwards it", async () => {
+    const received = [];
+    const upstream = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(req) {
+        const pin = req.headers.get("x-magpie-account") || "";
+        received.push({ path: new URL(req.url).pathname, pin });
+        return new Response(
+          `data: {"id":"r1","model":"gpt-5","choices":[{"delta":{"content":"1"}}]}\n\ndata: [DONE]\n\n`,
+          {
+            status: 200,
+            headers: {
+              "content-type": "text/event-stream",
+              "x-magpie-account": pin || "default-pool",
+            },
+          },
+        );
+      },
+    });
+    activeServers.push(upstream);
+
+    const otherServer = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(req) {
+        received.push({ path: "/other", pin: req.headers.get("x-magpie-account") || "" });
+        return Response.json({ ok: true });
+      },
+    });
+    activeServers.push(otherServer);
+
+    const baseOrigin = `http://127.0.0.1:${upstream.port}`;
+    const otherOrigin = `http://127.0.0.1:${otherServer.port}`;
+
+    // Two concurrent contexts with different account pins must not bleed into each other or other origins
+    const [resA, resB] = await Promise.all([
+      withCleanStreamDrain(
+        {
+          extraHeaders: { "X-Magpie-Account": "chatgpt/acc-A" },
+          extraHeadersOrigin: baseOrigin,
+        },
+        async (ctx) => {
+          const r1 = await fetch(`${baseOrigin}/v1/chat/completions`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ messages: [{ role: "user", content: "A" }] }),
+          });
+          await r1.text();
+          // Request to different origin must NOT get X-Magpie-Account
+          const r2 = await fetch(`${otherOrigin}/bank`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: "{}",
+          });
+          await r2.text();
+          await ctx.waitForDrains();
+          return ctx.records;
+        },
+      ),
+      withCleanStreamDrain(
+        {
+          extraHeaders: { "X-Magpie-Account": "chatgpt/acc-B" },
+          extraHeadersOrigin: baseOrigin,
+        },
+        async (ctx) => {
+          const r1 = await fetch(`${baseOrigin}/v1/chat/completions`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ messages: [{ role: "user", content: "B" }] }),
+          });
+          await r1.text();
+          await ctx.waitForDrains();
+          return ctx.records;
+        },
+      ),
+    ]);
+
+    expect(resA[0].routedAccount).toBe("chatgpt/acc-A");
+    expect(resB[0].routedAccount).toBe("chatgpt/acc-B");
+    const otherHit = received.find((x) => x.path === "/other");
+    expect(otherHit.pin).toBe("");
+    const pinsSeen = received.filter((x) => x.path === "/v1/chat/completions").map((x) => x.pin).sort();
+    expect(pinsSeen).toEqual(["chatgpt/acc-A", "chatgpt/acc-B"]);
+
+    // probeProtocol also forwards X-Magpie-Account cleanly
+    const probeRes = await probeProtocol(
+      {
+        sourceMode: "magpie",
+        magpieModelId: "chatgpt/gpt-5",
+        accountPin: "chatgpt/probe-pin",
+      },
+      { gatewayUrl: baseOrigin, timeoutMs: 5000 },
+    );
+    expect(probeRes.detectedApi).toBe("chat_completions");
+    expect(received.some((x) => x.pin === "chatgpt/probe-pin")).toBe(true);
+
+    // Invalid control char in accountPin is rejected
+    expect(() =>
+      validateDetectInput({ sourceMode: "magpie", magpieModelId: "chatgpt/gpt-5", accountPin: "bad\r\npin" }),
+    ).toThrow();
+  });
+
+  test("POST /api/detect supports single-account, multi-account Magpie batch, and external multi-key batch without leaking keys", async () => {
+    const dir = makeTempDir();
+    const store = createStore({ dataDir: dir });
+    const seenConfigs = [];
+    const fakeDetect = async (cfg) => {
+      seenConfigs.push({
+        sourceMode: cfg.sourceMode,
+        accountPin: cfg.accountPin,
+        accountLabel: cfg.accountLabel,
+        credentialId: cfg.credentialId,
+        credentialLabel: cfg.credentialLabel,
+        apiKey: cfg.apiKey,
+      });
+      if (cfg.accountPin === "chatgpt/broken") {
+        throw new Error("HTTP 429 quota exceeded on broken account");
+      }
+      const pred = cfg.accountPin === "chatgpt/downgraded" ? "gpt-4o-mini" : "gpt-6.3-astra";
+      const fam = "openai";
+      const analysis = makeAnalysis({
+        prediction: pred,
+        prediction_name: pred,
+        family_prediction: fam,
+        family_prediction_name: fam,
+        probability: 0.94,
+        results: [
+          { model: "gpt-6.3-astra", display_name: "GPT 6.3 Astra", family: "openai", score: 1.0, probability: 0.94 },
+          { model: "gpt-4o-mini", display_name: "GPT-4o mini", family: "openai", score: 0.8, probability: 0.06 },
+        ],
+      });
+      return {
+        builtAt: "2026-12-20T00:00:00Z",
+        bankSource: "cache",
+        sourceMode: cfg.sourceMode,
+        providerId: cfg.providerId || "",
+        providerName: cfg.providerName || "",
+        magpieModelId: cfg.magpieModelId || "",
+        accountPin: cfg.accountPin || "",
+        accountLabel: cfg.accountLabel || "",
+        credentialId: cfg.credentialId || "",
+        credentialLabel: cfg.credentialLabel || "",
+        routedAccount: cfg.accountPin || null,
+        baseUrl: cfg.baseUrl || "http://127.0.0.1:3425/v1",
+        claimedModel: cfg.claimedModel || cfg.model,
+        claimedDisplayName: cfg.claimedDisplayName || cfg.model,
+        api: cfg.api,
+        effort: "",
+        serviceTier: "",
+        durationMs: 120,
+        usage: null,
+        samples: [{ index: 0, state: "complete", count: 300, expected_count: 300, parsedText: "1 2 3" }],
+        analysis,
+        verdict: evaluateVerdict(cfg.claimedModel || cfg.model, analysis, [], {
+          claimedDisplayName: cfg.claimedDisplayName || "",
+        }),
+        error: null,
+      };
+    };
+
+    const jobs = createJobManager({ store, runDetectionImpl: fakeDetect, notifyImpl: () => ({ sent: false }) });
+    const scheduler = createScheduler({ store, jobs, runDetectionImpl: fakeDetect });
+    const server = createLoopbackServer({ port: 0, store, jobs, scheduler });
+    server.start();
+    activeServers.push(server);
+
+    const base = `http://127.0.0.1:${server.port}`;
+    const headers = { "content-type": "application/json", [TOKEN_HEADER]: server.token };
+
+    // 1. Magpie multi-account batch with 1 ok, 1 error (isolated), 1 downgraded
+    const batchRes = await localFetch(`${base}/api/detect`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        sourceMode: "magpie",
+        providerId: "chatgpt",
+        providerName: "ChatGPT",
+        magpieModelId: "chatgpt/gpt-6.3-astra",
+        model: "chatgpt/gpt-6.3-astra",
+        claimedModel: "gpt-6.3-astra",
+        claimedDisplayName: "GPT 6.3 Astra",
+        accounts: [
+          { pin: "chatgpt/acc-1", label: "Team #1" },
+          { pin: "chatgpt/broken", label: "Team Broken" },
+          { pin: "chatgpt/downgraded", label: "Team #2" },
+        ],
+        _batchJitterMs: 0,
+      }),
+    });
+    expect(batchRes.status).toBe(202);
+    const batchStart = await batchRes.json();
+    expect(batchStart.job.batchMode).toBe(true);
+    expect(batchStart.job.total).toBe(3);
+
+    // Wait for batch completion
+    let snap;
+    for (let i = 0; i < 40; i++) {
+      await new Promise((r) => setTimeout(r, 15));
+      snap = await (await localFetch(`${base}/api/jobs/current`, { headers })).json();
+      if (snap.manualJob?.status !== "running") break;
+    }
+    expect(snap.manualJob.status).toBe("done");
+    expect(snap.manualJob.completed).toBe(3);
+    expect(snap.manualJob.batchItems[0].verdict.code).toBe("match");
+    expect(snap.manualJob.batchItems[1].status).toBe("error");
+    expect(snap.manualJob.batchItems[1].error).toContain("429");
+    expect(snap.manualJob.batchItems[2].verdict.code).toBe("family_mismatch");
+
+    // 2. External multi-key batch — verify keys used in memory and ZERO leaked to disk/export
+    const extBatchRes = await localFetch(`${base}/api/detect`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        sourceMode: "external",
+        baseUrl: "https://relay.example.com/v1",
+        model: "gpt-6.3-astra",
+        api: "chat_completions",
+        keys: [
+          { label: "Relay Primary", apiKey: "sk-secret-alpha-111" },
+          { label: "Relay Backup", apiKey: "sk-secret-beta-222" },
+        ],
+        _batchJitterMs: 0,
+      }),
+    });
+    expect(extBatchRes.status).toBe(202);
+    for (let i = 0; i < 40; i++) {
+      await new Promise((r) => setTimeout(r, 15));
+      snap = await (await localFetch(`${base}/api/jobs/current`, { headers })).json();
+      if (snap.manualJob?.status !== "running") break;
+    }
+    expect(snap.manualJob.status).toBe("done");
+    expect(seenConfigs.filter((c) => c.sourceMode === "external").map((c) => c.apiKey)).toEqual([
+      "sk-secret-alpha-111",
+      "sk-secret-beta-222",
+    ]);
+
+    const exportJson = JSON.stringify(await (await localFetch(`${base}/api/history/export`, { headers })).json());
+    expect(exportJson).not.toContain("sk-secret-alpha-111");
+    expect(exportJson).not.toContain("sk-secret-beta-222");
+    expect(exportJson).toContain("Relay Primary");
+    expect(exportJson).toContain("Team #2");
+
+    jobs.stopAll();
+    scheduler.stop();
+  });
+
+  test("multi-account & multi-key targets CRUD, dynamic all_enabled expansion, single-account run, and adaptive_1_to_3 sampling", async () => {
+    const dir = makeTempDir();
+    const store = createStore({ dataDir: dir });
+    process.env.TEST_MULTI_KEY_1 = "sk-env-multi-1";
+    process.env.TEST_MULTI_KEY_2 = "sk-env-multi-2";
+
+    const fakeCatalog = {
+      ok: true,
+      accountsAvailable: true,
+      providers: [
+        {
+          id: "chatgpt",
+          name: "ChatGPT",
+          isGroup: false,
+          accounts: [
+            { id: "a1", pin: "chatgpt/a1", kind: "account", label: "Team Alpha", on: true, preferred: true, plan: "Team" },
+            { id: "a2", pin: "chatgpt/a2", kind: "account", label: "Team Beta", on: true, preferred: false, plan: "Team" },
+            { id: "a3", pin: "chatgpt/a3", kind: "account", label: "Free Off", on: false, preferred: false, plan: "Free" },
+          ],
+          models: [{ id: "chatgpt/gpt-6.3-astra", rawModel: "gpt-6.3-astra", displayName: "GPT 6.3 Astra" }],
+        },
+      ],
+    };
+
+    const detectCalls = [];
+    const retryCalls = [];
+    const scoredCalls = [];
+
+    const makeResult = (cfg, pred, count, prob = 0.92) => {
+      const analysis = makeAnalysis({
+        decision: count >= 3 ? "scored" : "partial",
+        prediction: pred,
+        prediction_name: pred,
+        family_prediction: "openai",
+        family_prediction_name: "OpenAI",
+        probability: count >= 3 ? prob : null,
+        results: [
+          { model: "gpt-6.3-astra", display_name: "GPT 6.3 Astra", family: "openai", score: 1.0, probability: prob },
+          { model: "gpt-4o-mini", display_name: "GPT-4o mini", family: "openai", score: 0.7, probability: 1 - prob },
+        ],
+      });
+      const samples = Array.from({ length: count }, (_, idx) => ({
+        index: idx,
+        state: "complete",
+        count: 300,
+        expected_count: 300,
+        parsedText: "10 20 30",
+      }));
+      return {
+        builtAt: "2026-12-20T00:00:00Z",
+        bankSource: "cache",
+        sourceMode: cfg.sourceMode,
+        providerId: cfg.providerId || "",
+        providerName: cfg.providerName || "",
+        magpieModelId: cfg.magpieModelId || "",
+        accountPin: cfg.accountPin || "",
+        accountLabel: cfg.accountLabel || "",
+        credentialId: cfg.credentialId || "",
+        credentialLabel: cfg.credentialLabel || "",
+        routedAccount: cfg.accountPin || null,
+        baseUrl: cfg.baseUrl || "http://127.0.0.1:3425/v1",
+        claimedModel: cfg.claimedModel || cfg.model,
+        claimedDisplayName: cfg.claimedDisplayName || cfg.model,
+        api: cfg.api,
+        effort: "",
+        serviceTier: "",
+        durationMs: 80,
+        usage: null,
+        samples,
+        analysis,
+        verdict: evaluateVerdict(cfg.claimedModel || cfg.model, analysis, samples, {
+          claimedDisplayName: cfg.claimedDisplayName || "",
+        }),
+        error: null,
+      };
+    };
+
+    const runDetectionImpl = async (cfg) => {
+      detectCalls.push({
+        accountPin: cfg.accountPin,
+        credentialId: cfg.credentialId,
+        apiKey: cfg.apiKey,
+        count: cfg.count,
+      });
+      // a1 matches on round 1 -> fast_pass! a2 returns downgraded on round 1 -> escalates to 3 rounds!
+      const pred = cfg.accountPin === "chatgpt/a2" ? "gpt-4o-mini" : "gpt-6.3-astra";
+      return makeResult(cfg, pred, cfg.count);
+    };
+
+    const runSingleSampleImpl = async (cfg, { index }) => {
+      retryCalls.push({ accountPin: cfg.accountPin, index });
+      return {
+        sample: {
+          index,
+          state: "complete",
+          count: 300,
+          expected_count: 300,
+          parsedText: "10 20 30",
+        },
+      };
+    };
+
+    const scoreSamplesImpl = async (cfg, samples) => {
+      scoredCalls.push({ accountPin: cfg.accountPin, count: samples.length });
+      return makeResult(cfg, "gpt-4o-mini", samples.length, 0.91);
+    };
+
+    const toasts = [];
+    const jobs = createJobManager({
+      store,
+      runDetectionImpl,
+      notifyImpl: (n) => {
+        toasts.push(n);
+        return { sent: true };
+      },
+    });
+    const scheduler = createScheduler({
+      store,
+      jobs,
+      runDetectionImpl,
+      runSingleSampleImpl,
+      scoreSamplesImpl,
+      fetchCatalogImpl: async () => fakeCatalog,
+      jitterRangeMs: [0, 0],
+      sameProviderJitterRangeMs: [0, 0],
+    });
+    const server = createLoopbackServer({
+      port: 0,
+      store,
+      jobs,
+      scheduler,
+      fetchCatalogImpl: async () => fakeCatalog,
+    });
+    server.start();
+    activeServers.push(server);
+
+    const base = `http://127.0.0.1:${server.port}`;
+    const headers = { "content-type": "application/json", [TOKEN_HEADER]: server.token };
+
+    // Create Magpie all_enabled target with adaptive_1_to_3
+    const createMagpie = await localFetch(`${base}/api/targets`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        sourceMode: "magpie",
+        providerId: "chatgpt",
+        providerName: "ChatGPT",
+        magpieModelId: "chatgpt/gpt-6.3-astra",
+        model: "gpt-6.3-astra",
+        claimedDisplayName: "GPT 6.3 Astra",
+        accountMode: "all_enabled",
+        includeDisabledAccounts: false,
+        sampleStrategy: "adaptive_1_to_3",
+        intervalHours: 12,
+        enabled: true,
+      }),
+    });
+    expect(createMagpie.status).toBe(201);
+    const magpieTarget = (await createMagpie.json()).target;
+    expect(magpieTarget.accountMode).toBe("all_enabled");
+    expect(magpieTarget.sampleStrategy).toBe("adaptive_1_to_3");
+
+    // Create external multi-credential target (2 enabled, 1 disabled)
+    const createExt = await localFetch(`${base}/api/targets`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        sourceMode: "external",
+        alias: "Multi Relay",
+        baseUrl: "https://relay.example.com/v1",
+        model: "gpt-6.3-astra",
+        credentialMode: "multi",
+        credentials: [
+          { id: "c1", label: "Key One", enabled: true, auth: { type: "env", envVar: "TEST_MULTI_KEY_1" } },
+          { id: "c2", label: "Key Two", enabled: true, auth: { type: "env", envVar: "TEST_MULTI_KEY_2" } },
+          { id: "c3", label: "Key Off", enabled: false, auth: { type: "env", envVar: "TEST_MULTI_KEY_1" } },
+        ],
+        intervalHours: 12,
+        enabled: true,
+      }),
+    });
+    expect(createExt.status).toBe(201);
+    const extTarget = (await createExt.json()).target;
+    expect(extTarget.credentialMode).toBe("multi");
+    expect(extTarget.credentials.length).toBe(3);
+
+    // Enable scheduler & check dueRunItems -> 2 enabled chatgpt accounts + 2 enabled external keys = 4 items
+    store.saveState({ schedulerEnabled: true });
+    const dueItems = await scheduler.dueRunItems();
+    expect(dueItems.length).toBe(4);
+    expect(dueItems.map((x) => x.accountKey)).toEqual(["chatgpt/a1", "chatgpt/a2", "c1", "c2"]);
+
+    await scheduler.runBatch(dueItems, "scheduled");
+
+    // a1 fast-passed in 1 round (no retry calls), a2 escalated to 3 rounds (retry indices 1 & 2 + scoreSamples)
+    expect(detectCalls.find((c) => c.accountPin === "chatgpt/a1").count).toBe(1);
+    expect(detectCalls.find((c) => c.accountPin === "chatgpt/a2").count).toBe(1);
+    expect(retryCalls).toEqual([
+      { accountPin: "chatgpt/a2", index: 1 },
+      { accountPin: "chatgpt/a2", index: 2 },
+    ]);
+    expect(scoredCalls).toEqual([{ accountPin: "chatgpt/a2", count: 3 }]);
+
+    // External multi-key resolved distinct API keys
+    expect(detectCalls.find((c) => c.credentialId === "c1").apiKey).toBe("sk-env-multi-1");
+    expect(detectCalls.find((c) => c.credentialId === "c2").apiKey).toBe("sk-env-multi-2");
+
+    // Toast fired for chatgpt/a2 and includes account label "Team Beta"
+    expect(toasts.length).toBe(1);
+    expect(toasts[0].body).toContain("Team Beta");
+
+    // GET /api/targets returns per-account accountRuns
+    const tgtResp = await (await localFetch(`${base}/api/targets`, { headers })).json();
+    const gotMagpie = tgtResp.targets.find((t) => t.id === magpieTarget.id);
+    expect(gotMagpie.accountRuns["chatgpt/a1"].lastAdaptiveStage).toBe("fast_pass");
+    expect(gotMagpie.accountRuns["chatgpt/a2"].lastAdaptiveStage).toBe("escalated_3");
+    expect(gotMagpie.accountRuns["chatgpt/a2"].lastVerdict).toBe("family_mismatch");
+
+    // Single-account manual run via POST /api/schedule/run-all with { targetId, accountKey } (even for disabled a3!)
+    const prevDetectCount = detectCalls.length;
+    const singleAccRes = await localFetch(`${base}/api/schedule/run-all`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ targetId: magpieTarget.id, accountKey: "chatgpt/a3" }),
+    });
+    expect(singleAccRes.status).toBe(202);
+    for (let i = 0; i < 40; i++) {
+      await new Promise((r) => setTimeout(r, 15));
+      const cur = await (await localFetch(`${base}/api/jobs/current`, { headers })).json();
+      if (!cur.autoJob || cur.autoJob.status !== "running") {
+        if (detectCalls.length > prevDetectCount) break;
+      }
+    }
+    expect(detectCalls[detectCalls.length - 1].accountPin).toBe("chatgpt/a3");
+
+    // Deleting target cleans up all targetId::* account lastRuns
+    const delRes = await localFetch(`${base}/api/targets/${magpieTarget.id}`, { method: "DELETE", headers });
+    expect(delRes.status).toBe(200);
+    expect(store.getTargetAccountRuns(magpieTarget.id)).toEqual({});
+
+    delete process.env.TEST_MULTI_KEY_1;
+    delete process.env.TEST_MULTI_KEY_2;
+    jobs.stopAll();
+    scheduler.stop();
+  });
+
+  test("history previous comparison and anomaly cooldown dedup are strictly isolated per account/key", () => {
+    const dir = makeTempDir();
+    const store = createStore({ dataDir: dir });
+
+    // Interleave runs for Account A and Account B under the same target
+    store.appendResult({
+      source: "auto",
+      targetId: "tgt-1",
+      providerName: "ChatGPT",
+      accountPin: "chatgpt/a1",
+      accountLabel: "Team #1",
+      claimedModel: "gpt-6.3-astra",
+      verdict: { code: "match", severity: "ok" },
+      analysis: { prediction: "gpt-6.3-astra", prediction_name: "GPT 6.3 Astra", probability: 0.96 },
+    });
+    store.appendResult({
+      source: "auto",
+      targetId: "tgt-1",
+      providerName: "ChatGPT",
+      accountPin: "chatgpt/a2",
+      accountLabel: "Team #2",
+      claimedModel: "gpt-6.3-astra",
+      verdict: { code: "family_mismatch", severity: "warn" },
+      analysis: { prediction: "gpt-4o-mini", prediction_name: "GPT-4o mini", probability: 0.89 },
+    });
+    store.appendResult({
+      source: "auto",
+      targetId: "tgt-1",
+      providerName: "ChatGPT",
+      accountPin: "chatgpt/a1",
+      accountLabel: "Team #1",
+      claimedModel: "gpt-6.3-astra",
+      verdict: { code: "match", severity: "ok" },
+      analysis: { prediction: "gpt-6.3-astra", prediction_name: "GPT 6.3 Astra", probability: 0.95 },
+    });
+
+    // Latest run for a1 must compare against a1's previous run (match), NOT a2's run (family_mismatch)
+    const histA1 = store.listHistory({ accountKey: "chatgpt/a1" });
+    expect(histA1.total).toBe(2);
+    expect(histA1.items[0].previous.verdictCode).toBe("match");
+    expect(histA1.items[0].previous.prediction).toBe("gpt-6.3-astra");
+
+    const histA2 = store.listHistory({ accountKey: "chatgpt/a2" });
+    expect(histA2.total).toBe(1);
+    expect(histA2.items[0].previous).toBeNull();
+
+    // Alert cooldown dedup: Account A alert does NOT suppress Account B alert
+    const dedupStore = {};
+    const sentTitles = [];
+    const now = Date.parse("2026-12-21T10:00:00Z");
+    const recA = {
+      source: "auto",
+      targetId: "tgt-1",
+      providerName: "ChatGPT",
+      accountPin: "chatgpt/a1",
+      accountLabel: "Team #1",
+      claimedModel: "gpt-6.3-astra",
+      verdict: { code: "family_mismatch", severity: "warn", topModel: "gpt-4o-mini", topModelName: "GPT-4o mini", probability: 0.88 },
+    };
+    const recB = {
+      ...recA,
+      accountPin: "chatgpt/a2",
+      accountLabel: "Team #2",
+    };
+
+    const r1 = notifyIfAnomaly(recA, {
+      dedupEnabled: true,
+      alertCooldownMinutes: 60,
+      alertDedup: dedupStore,
+      nowMs: now,
+      onAlertSent: (k, info) => {
+        dedupStore[k] = info;
+      },
+      notifyImpl: (n) => {
+        sentTitles.push(n.body);
+        return { sent: true };
+      },
+    });
+    expect(r1.notified).toBe(true);
+    expect(r1.suppressed).toBe(false);
+
+    // Same account A within cooldown -> suppressed
+    const r2 = notifyIfAnomaly(recA, {
+      dedupEnabled: true,
+      alertCooldownMinutes: 60,
+      alertDedup: dedupStore,
+      nowMs: now + 60_000,
+      notifyImpl: (n) => {
+        sentTitles.push(n.body);
+        return { sent: true };
+      },
+    });
+    expect(r2.suppressed).toBe(true);
+
+    // Different account B within cooldown -> NOT suppressed!
+    const r3 = notifyIfAnomaly(recB, {
+      dedupEnabled: true,
+      alertCooldownMinutes: 60,
+      alertDedup: dedupStore,
+      nowMs: now + 60_000,
+      onAlertSent: (k, info) => {
+        dedupStore[k] = info;
+      },
+      notifyImpl: (n) => {
+        sentTitles.push(n.body);
+        return { sent: true };
+      },
+    });
+    expect(r3.notified).toBe(true);
+    expect(r3.suppressed).toBe(false);
+    expect(sentTitles[0]).toContain("Team #1");
+    expect(sentTitles[1]).toContain("Team #2");
+
+    // Webhook payload includes accountPin and accountLabel
+    const hookPayload = buildWebhookPayload("https://hooks.example.com/alert", {
+      title: "alert",
+      body: "msg",
+      record: recB,
+    });
+    expect(hookPayload.target.accountPin).toBe("chatgpt/a2");
+    expect(hookPayload.target.accountLabel).toBe("Team #2");
+  });
+
+  test("external multi-key DPAPI preserves saved cipher on blank edit, never leaks cipher, and manual batch cancels cleanly", async () => {
+    const dir = makeTempDir();
+    const store = createStore({ dataDir: dir });
+
+    let blockSecond;
+    const secondStarted = new Promise((r) => {
+      blockSecond = r;
+    });
+    let releaseSecond;
+    const runDetectionImpl = async (cfg, opts) => {
+      if (cfg.accountPin === "chatgpt/slow") {
+        blockSecond();
+        await new Promise((resolve) => {
+          releaseSecond = resolve;
+          opts.signal?.addEventListener("abort", () => resolve(), { once: true });
+        });
+        throw new Error("cancelled");
+      }
+      return {
+        builtAt: "2026-12-20T00:00:00Z",
+        bankSource: "cache",
+        sourceMode: cfg.sourceMode,
+        providerId: cfg.providerId || "",
+        providerName: cfg.providerName || "",
+        magpieModelId: cfg.magpieModelId || "",
+        accountPin: cfg.accountPin || "",
+        accountLabel: cfg.accountLabel || "",
+        baseUrl: cfg.baseUrl || "http://127.0.0.1:3425/v1",
+        claimedModel: cfg.claimedModel || cfg.model,
+        claimedDisplayName: cfg.claimedDisplayName || cfg.model,
+        api: cfg.api,
+        effort: "",
+        serviceTier: "",
+        durationMs: 20,
+        usage: null,
+        samples: [{ index: 0, state: "complete", count: 300, expected_count: 300, parsedText: "1 2" }],
+        analysis: makeAnalysis({ prediction: "gpt-5", prediction_name: "GPT-5" }),
+        verdict: { code: "match", severity: "ok", probability: 0.95 },
+        error: null,
+      };
+    };
+
+    const jobs = createJobManager({ store, runDetectionImpl, notifyImpl: () => ({ sent: false }) });
+    const scheduler = createScheduler({ store, jobs, runDetectionImpl });
+    const server = createLoopbackServer({ port: 0, store, jobs, scheduler });
+    server.start();
+    activeServers.push(server);
+
+    const base = `http://127.0.0.1:${server.port}`;
+    const headers = { "content-type": "application/json", [TOKEN_HEADER]: server.token };
+
+    // 1. Test DPAPI multi-credential create + blank edit preserving cipher (Windows) or env fallback
+    if (isDpapiSupported()) {
+      const createRes = await localFetch(`${base}/api/targets`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          sourceMode: "external",
+          alias: "DPAPI Multi",
+          baseUrl: "https://relay.example.com/v1",
+          model: "gpt-5",
+          credentialMode: "multi",
+          credentials: [
+            { id: "dp1", label: "Key A", enabled: true, auth: { type: "dpapi", apiKey: "sk-dpapi-secret-1" } },
+          ],
+          intervalHours: 12,
+        }),
+      });
+      expect(createRes.status).toBe(201);
+      const created = (await createRes.json()).target;
+      expect(JSON.stringify(created)).not.toContain("sk-dpapi-secret-1");
+      expect(JSON.stringify(created)).not.toContain("cipher");
+      expect(created.credentials[0].auth).toEqual({ type: "dpapi", configured: true });
+
+      const storedBefore = store.getTarget(created.id);
+      const savedCipher = storedBefore.credentials[0].auth.cipher;
+      expect(savedCipher).toBeTruthy();
+
+      // Update label while leaving apiKey blank -> cipher must be preserved!
+      const editRes = await localFetch(`${base}/api/targets/${created.id}`, {
+        method: "PUT",
+        headers,
+        body: JSON.stringify({
+          credentialMode: "multi",
+          credentials: [
+            { id: "dp1", label: "Key A Renamed", enabled: true, auth: { type: "dpapi" } },
+          ],
+        }),
+      });
+      expect(editRes.status).toBe(200);
+      const storedAfter = store.getTarget(created.id);
+      expect(storedAfter.credentials[0].label).toBe("Key A Renamed");
+      expect(storedAfter.credentials[0].auth.cipher).toBe(savedCipher);
+    }
+
+    // 2. Test manual batch cancel stops remaining queued items cleanly
+    const startRes = await localFetch(`${base}/api/detect`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        sourceMode: "magpie",
+        providerId: "chatgpt",
+        providerName: "ChatGPT",
+        magpieModelId: "chatgpt/gpt-5",
+        model: "chatgpt/gpt-5",
+        accounts: [
+          { pin: "chatgpt/fast", label: "Fast" },
+          { pin: "chatgpt/slow", label: "Slow" },
+          { pin: "chatgpt/never", label: "Never" },
+        ],
+        _batchJitterMs: 0,
+      }),
+    });
+    expect(startRes.status).toBe(202);
+    await secondStarted;
+
+    const cancelRes = await localFetch(`${base}/api/detect/cancel`, { method: "POST", headers });
+    expect(cancelRes.status).toBe(200);
+    expect((await cancelRes.json()).cancelled).toBe(true);
+    releaseSecond?.();
+
+    let snap;
+    for (let i = 0; i < 40; i++) {
+      await new Promise((r) => setTimeout(r, 15));
+      snap = await (await localFetch(`${base}/api/jobs/current`, { headers })).json();
+      if (snap.manualJob?.status !== "running") break;
+    }
+    expect(snap.manualJob.status).toBe("cancelled");
+    expect(snap.manualJob.batchItems[0].status).toBe("done");
+    expect(snap.manualJob.batchItems[1].status).toBe("cancelled");
+    expect(snap.manualJob.batchItems[2].status).toBe("cancelled");
+
+    jobs.stopAll();
+    scheduler.stop();
+  });
+
+  test("supports custom polling interval hours (0.5h..720h) for default schedule and follow-default/custom targets", async () => {
+    const dir = makeTempDir();
+    const store = createStore({ dataDir: dir });
+    const jobs = createJobManager({ store, notifyImpl: () => ({ sent: false }) });
+    let fakeNow = Date.parse("2026-12-21T00:00:00Z");
+    const scheduler = createScheduler({ store, jobs, nowFn: () => fakeNow });
+    const server = createLoopbackServer({ port: 0, store, jobs, scheduler });
+    server.start();
+    activeServers.push(server);
+
+    const base = `http://127.0.0.1:${server.port}`;
+    const headers = { "content-type": "application/json", [TOKEN_HEADER]: server.token };
+
+    // Out-of-range interval rejected
+    const badRes = await localFetch(`${base}/api/schedule`, {
+      method: "PUT",
+      headers,
+      body: JSON.stringify({ defaultIntervalHours: 0.1 }),
+    });
+    expect(badRes.status).toBe(400);
+
+    // Custom default interval (3h) accepted
+    const okSch = await localFetch(`${base}/api/schedule`, {
+      method: "PUT",
+      headers,
+      body: JSON.stringify({ schedulerEnabled: true, defaultIntervalHours: 3 }),
+    });
+    expect(okSch.status).toBe(200);
+    expect((await okSch.json()).defaultIntervalHours).toBe(3);
+
+    // Target 1 follows default (intervalHours: null); Target 2 uses custom 1.5h
+    const t1 = (
+      await (
+        await localFetch(`${base}/api/targets`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            sourceMode: "magpie",
+            providerId: "chatgpt",
+            providerName: "ChatGPT",
+            magpieModelId: "chatgpt/gpt-5",
+            model: "gpt-5",
+            intervalHours: null,
+          }),
+        })
+      ).json()
+    ).target;
+    expect(t1.intervalHours).toBeNull();
+
+    const t2 = (
+      await (
+        await localFetch(`${base}/api/targets`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            sourceMode: "magpie",
+            providerId: "chatgpt",
+            providerName: "ChatGPT",
+            magpieModelId: "chatgpt/gpt-5-mini",
+            model: "gpt-5-mini",
+            intervalHours: 1.5,
+          }),
+        })
+      ).json()
+    ).target;
+    expect(t2.intervalHours).toBe(1.5);
+
+    // Record both ran at t=0
+    store.recordTargetRun(t1.id, { lastRunAt: new Date(fakeNow).toISOString(), lastStatus: "done" });
+    store.recordTargetRun(t2.id, { lastRunAt: new Date(fakeNow).toISOString(), lastStatus: "done" });
+
+    // At +1h: neither is due
+    fakeNow += 1 * 3600_000;
+    expect((await scheduler.dueRunItems()).map((x) => x.target.id)).toEqual([]);
+
+    // At +2h: only t2 (1.5h) is due
+    fakeNow += 1 * 3600_000;
+    expect((await scheduler.dueRunItems()).map((x) => x.target.id)).toEqual([t2.id]);
+
+    // At +3h: both t1 (follows default 3h) and t2 are due
+    fakeNow += 1 * 3600_000;
+    expect((await scheduler.dueRunItems()).map((x) => x.target.id)).toEqual([t1.id, t2.id]);
+
+    jobs.stopAll();
+    scheduler.stop();
+  });
+
+  test("manual schedule runs bypass cooldown dedup while background scheduled ticks enforce cooldown", async () => {
+    const dir = makeTempDir();
+    const store = createStore({ dataDir: dir });
+    const toasts = [];
+    const fakeDetect = async (cfg) => {
+      const analysis = makeAnalysis({
+        prediction: "gpt-4o-mini",
+        prediction_name: "GPT-4o mini",
+        family_prediction: "openai",
+        family_prediction_name: "OpenAI",
+        probability: 0.95,
+        results: [
+          { model: "gpt-6.3-astra", display_name: "GPT 6.3 Astra", family: "openai", score: 0.5, probability: 0.05 },
+          { model: "gpt-4o-mini", display_name: "GPT-4o mini", family: "openai", score: 1.0, probability: 0.95 },
+        ],
+      });
+      return {
+        builtAt: "2026-12-20T00:00:00Z",
+        bankSource: "cache",
+        sourceMode: cfg.sourceMode,
+        providerId: cfg.providerId || "",
+        providerName: cfg.providerName || "",
+        magpieModelId: cfg.magpieModelId || "",
+        accountPin: cfg.accountPin || "",
+        accountLabel: cfg.accountLabel || "",
+        baseUrl: cfg.baseUrl || "http://127.0.0.1:3425/v1",
+        claimedModel: cfg.claimedModel || cfg.model,
+        claimedDisplayName: cfg.claimedDisplayName || cfg.model,
+        api: cfg.api,
+        effort: "",
+        serviceTier: "",
+        durationMs: 20,
+        usage: null,
+        samples: [{ index: 0, state: "complete", count: 300, expected_count: 300, parsedText: "1 2" }],
+        analysis,
+        verdict: evaluateVerdict(cfg.claimedModel || cfg.model, analysis, [], {
+          claimedDisplayName: cfg.claimedDisplayName || "",
+        }),
+        error: null,
+      };
+    };
+
+    const jobs = createJobManager({
+      store,
+      runDetectionImpl: fakeDetect,
+      notifyImpl: (n) => {
+        toasts.push(n);
+        return { sent: true };
+      },
+    });
+    const scheduler = createScheduler({
+      store,
+      jobs,
+      runDetectionImpl: fakeDetect,
+      jitterRangeMs: [0, 0],
+      sameProviderJitterRangeMs: [0, 0],
+    });
+    const t = store.upsertTarget({
+      alias: "ChatGPT Astra",
+      sourceMode: "magpie",
+      providerId: "chatgpt",
+      providerName: "ChatGPT",
+      magpieModelId: "chatgpt/gpt-6.3-astra",
+      model: "gpt-6.3-astra",
+      api: "responses",
+      intervalHours: 6,
+      enabled: true,
+      auth: { type: "magpie" },
+    });
+
+    // 1st background scheduled run -> notifies & starts 60-min cooldown
+    await scheduler.runBatch([t], "scheduled");
+    expect(toasts.length).toBe(1);
+
+    // 2nd background scheduled run within cooldown -> suppressed
+    await scheduler.runBatch([t], "scheduled");
+    expect(toasts.length).toBe(1);
+
+    // Manual "Run All" / "Run Now" from schedule tab within cooldown -> MUST notify!
+    await scheduler.runBatch([t], "manual_all");
+    expect(toasts.length).toBe(2);
+
+    await scheduler.runBatch([t], "manual_target");
+    expect(toasts.length).toBe(3);
+
+    jobs.stopAll();
+    scheduler.stop();
+  });
+});

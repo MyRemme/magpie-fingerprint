@@ -76,6 +76,32 @@
           </div>
 
           <div id="m-model-meta" class="model-meta"></div>
+
+          <!-- Magpie Multi-Account / Multi-Key Selector (auto-shown when provider has >= 2 accounts/keys) -->
+          <div id="m-account-box" class="account-picker-box" hidden>
+            <div class="account-picker-head">
+              <div class="account-picker-title">
+                <span data-t="accountSelectorLabel">账号 / 密钥</span>
+                <span id="m-account-count" class="tag info"></span>
+              </div>
+              <div class="seg small" role="tablist" id="m-account-mode-seg">
+                <button type="button" role="tab" data-amode="single" aria-selected="true" data-t="accountSingleMode">单账号</button>
+                <button type="button" role="tab" data-amode="batch" aria-selected="false" data-t="accountBatchMode">多账号批量</button>
+              </div>
+            </div>
+            <div id="m-account-single-wrap">
+              <select id="m-account-select"></select>
+            </div>
+            <div id="m-account-batch-wrap" hidden>
+              <div class="account-quick-actions">
+                <button id="btn-m-acc-enabled" type="button" class="link-btn" data-t="selectEnabledAccounts">全选已启用</button>
+                <button id="btn-m-acc-all" type="button" class="link-btn" data-t="selectAllAccounts">全选</button>
+                <button id="btn-m-acc-none" type="button" class="link-btn" data-t="clearAccounts">清空</button>
+                <span id="m-acc-selected-note" class="muted-note"></span>
+              </div>
+              <div id="m-account-checklist" class="account-checklist"></div>
+            </div>
+          </div>
         </div>
 
         <!-- Mode B: External Custom Endpoint -->
@@ -85,16 +111,25 @@
               <span data-t="baseUrl">Base URL</span>
               <input id="e-baseurl" type="url" placeholder="https://api.example.com/v1" autocomplete="off" spellcheck="false">
             </label>
-            <label class="field span-2">
-              <span data-t="apiKey">API Key（仅本次内存使用，不落盘）</span>
-              <div class="secret-input">
+            <div class="field span-2">
+              <div class="account-picker-head" style="margin-bottom:4px">
+                <span data-t="apiKey">API Key（仅本次内存使用，不落盘）</span>
+                <div class="seg small" role="tablist" id="e-key-mode-seg">
+                  <button type="button" role="tab" data-kmode="single" aria-selected="true" data-t="singleKeyMode">单密钥</button>
+                  <button type="button" role="tab" data-kmode="batch" aria-selected="false" data-t="batchKeyMode">多密钥批量</button>
+                </div>
+              </div>
+              <div id="e-single-key-wrap" class="secret-input">
                 <input id="e-apikey" type="password" placeholder="sk-..." autocomplete="off" spellcheck="false">
                 <button id="btn-toggle-key" type="button" class="secret-toggle" aria-pressed="false" aria-label="Show key">
                   <svg class="eye-show" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/></svg>
                   <svg class="eye-hide" viewBox="0 0 24 24" aria-hidden="true"><path d="m3 3 18 18M10.6 5.1A12 12 0 0 1 12 5c6.5 0 10 7 10 7a17 17 0 0 1-3.1 4.1M6.5 6.5A20 20 0 0 0 2 12s3.5 7 10 7a12 12 0 0 0 5.5-1.5M9.9 9.9a3 3 0 0 0 4.2 4.2"/></svg>
                 </button>
               </div>
-            </label>
+              <div id="e-multi-key-wrap" hidden>
+                <textarea id="e-apikeys-batch" rows="4" placeholder="每行一把密钥，支持 标签=sk-xxx 或直接粘贴 sk-xxx（仅内存本次测试，不落盘）" spellcheck="false"></textarea>
+              </div>
+            </div>
             <label class="field">
               <span data-t="claimedModel">声称模型名</span>
               <input id="e-model" type="text" placeholder="deepseek-v4-pro / claude-opus-4-5" autocomplete="off" spellcheck="false">
@@ -183,6 +218,7 @@
           <h2 data-t="liveProgress">样本进度</h2>
           <span id="progress-meta"></span>
         </div>
+        <div id="batch-progress-box" class="manual-batch-box" hidden></div>
         <div id="samples-tiles" class="tiles three-col"></div>
       </section>
 
@@ -249,8 +285,13 @@
               <option value="6">每 6 小时</option>
               <option value="12">每 12 小时</option>
               <option value="24">每 24 小时</option>
+              <option value="custom" data-t="intervalCustomOpt">自定义…</option>
             </select>
           </label>
+          <span id="sch-interval-custom-wrap" class="custom-interval-wrap" hidden>
+            <input id="sch-interval-custom" type="number" min="0.5" max="720" step="any" value="8">
+            <span data-t="hoursUnit">小时</span>
+          </span>
           <label class="inline-pair">
             <span data-t="minProb">置信度下限</span>
             <input id="sch-min-prob" type="number" min="0.1" max="0.99" step="0.05" value="0.50" style="width:74px">
@@ -261,6 +302,7 @@
           </label>
           <button id="btn-save-schedule" class="secondary small" type="button" data-t="save">保存</button>
         </div>
+        <div id="sch-effective-hint" class="sch-effective-hint"></div>
         <div id="auto-batch-box" class="batch-box" hidden></div>
       </div>
 
@@ -276,6 +318,10 @@
       <div class="section-heading">
         <h2 data-t="historyHeading">历史记录与前后对比</h2>
         <div class="heading-right">
+          <span id="hist-account-filter-chip" class="account-filter-chip" hidden>
+            <span id="hist-account-filter-text"></span>
+            <button id="btn-clear-hist-account" type="button" class="icon-mini" aria-label="Clear account filter">×</button>
+          </span>
           <div class="seg small" role="tablist" id="hist-filter-seg">
             <button type="button" role="tab" data-source="all" aria-selected="true" data-t="filterAll">全部</button>
             <button type="button" role="tab" data-source="manual" aria-selected="false" data-t="filterManual">手动</button>
@@ -293,7 +339,7 @@
       <div class="plugin-meta-grid">
         <div class="meta-cell">
           <span class="meta-label" data-t="metaVersion">版本</span>
-          <strong id="meta-version">v0.4.2</strong>
+          <strong id="meta-version">v0.5.0</strong>
         </div>
         <div class="meta-cell">
           <span class="meta-label" data-t="metaLicense">许可证</span>
@@ -426,6 +472,32 @@
               <span data-t="modelSelectLabel">模型</span>
               <select id="t-magpie-model"></select>
             </label>
+            <div id="t-magpie-account-wrap" class="account-picker-box">
+              <div class="account-picker-head">
+                <span data-t="targetAccountScope">账号 / 密钥轮询范围</span>
+                <div class="seg small" role="tablist" id="t-acc-mode-seg">
+                  <button type="button" role="tab" data-tamode="default" aria-selected="true" data-t="accScopeDefault">默认路由</button>
+                  <button type="button" role="tab" data-tamode="all_enabled" aria-selected="false" data-t="accScopeAll">全部已启用</button>
+                  <button type="button" role="tab" data-tamode="specific" aria-selected="false" data-t="accScopeSpecific">指定账号</button>
+                </div>
+              </div>
+              <div id="t-acc-all-opts" hidden>
+                <label class="switch-inline" style="margin-top:6px">
+                  <input id="t-acc-include-disabled" class="slide-switch" type="checkbox" role="switch">
+                  <span data-t="includeDisabledAccounts">同时包含未启用的账号/密钥</span>
+                </label>
+                <p id="t-acc-all-summary" class="muted-note" style="margin:4px 0 0"></p>
+              </div>
+              <div id="t-acc-specific-opts" hidden>
+                <div class="account-quick-actions" style="margin-top:6px">
+                  <button id="btn-t-acc-enabled" type="button" class="link-btn" data-t="selectEnabledAccounts">全选已启用</button>
+                  <button id="btn-t-acc-all" type="button" class="link-btn" data-t="selectAllAccounts">全选</button>
+                  <button id="btn-t-acc-none" type="button" class="link-btn" data-t="clearAccounts">清空</button>
+                  <span id="t-acc-selected-note" class="muted-note"></span>
+                </div>
+                <div id="t-acc-checklist" class="account-checklist"></div>
+              </div>
+            </div>
           </div>
 
           <div id="t-external-fields" class="fields" hidden>
@@ -437,21 +509,36 @@
               <span data-t="claimedModel">声称模型名</span>
               <input id="t-model" type="text" placeholder="deepseek-v4-pro" spellcheck="false">
             </label>
-            <label>
-              <span data-t="credMode">密钥方式</span>
-              <select id="t-auth-type">
-                <option value="env">环境变量引用（推荐，零明文）</option>
-                <option value="dpapi">Windows DPAPI 加密保存</option>
-              </select>
-            </label>
-            <label id="t-env-wrap">
-              <span data-t="envVarName">环境变量名</span>
-              <input id="t-env-var" type="text" placeholder="OPENAI_API_KEY" spellcheck="false">
-            </label>
-            <label id="t-key-wrap" hidden>
-              <span data-t="dpapiKey">API Key（当前用户 DPAPI 加密）</span>
-              <input id="t-api-key" type="password" placeholder="留空表示保留已存密钥" autocomplete="off">
-            </label>
+            <div class="account-picker-head" style="margin-top:4px">
+              <span data-t="targetCredPoolLabel">密钥配置</span>
+              <div class="seg small" role="tablist" id="t-cred-mode-seg">
+                <button type="button" role="tab" data-tcmode="single" aria-selected="true" data-t="singleKeyMode">单密钥</button>
+                <button type="button" role="tab" data-tcmode="multi" aria-selected="false" data-t="multiKeyPoolMode">多密钥池</button>
+              </div>
+            </div>
+            <div id="t-single-cred-wrap" class="fields">
+              <label>
+                <span data-t="credMode">密钥方式</span>
+                <select id="t-auth-type">
+                  <option value="env">环境变量引用（推荐，零明文）</option>
+                  <option value="dpapi">Windows DPAPI 加密保存</option>
+                </select>
+              </label>
+              <label id="t-env-wrap">
+                <span data-t="envVarName">环境变量名</span>
+                <input id="t-env-var" type="text" placeholder="OPENAI_API_KEY" spellcheck="false">
+              </label>
+              <label id="t-key-wrap" hidden>
+                <span data-t="dpapiKey">API Key（当前用户 DPAPI 加密）</span>
+                <input id="t-api-key" type="password" placeholder="留空表示保留已存密钥" autocomplete="off">
+              </label>
+            </div>
+            <div id="t-multi-cred-wrap" class="fields" hidden>
+              <div id="t-creds-list" class="cred-pool-list"></div>
+              <div>
+                <button id="btn-add-cred-row" type="button" class="secondary small" data-t="addCredRow">+ 添加密钥</button>
+              </div>
+            </div>
           </div>
         </div>
 
@@ -501,12 +588,28 @@
               <span data-t="timeoutSec">首字节超时（秒）</span>
               <input id="t-timeout" type="number" min="10" max="600" value="120">
             </label>
-            <label>
+            <div class="field">
               <span data-t="targetInterval">体检周期</span>
-              <select id="t-interval">
-                <option value="6">每 6 小时</option>
-                <option value="12" selected>每 12 小时</option>
-                <option value="24">每 24 小时</option>
+              <div class="inline-field">
+                <select id="t-interval">
+                  <option value="" selected data-t="intervalFollowDefault">跟随默认周期</option>
+                  <option value="6">每 6 小时</option>
+                  <option value="12">每 12 小时</option>
+                  <option value="24">每 24 小时</option>
+                  <option value="custom" data-t="intervalCustomOpt">自定义…</option>
+                </select>
+                <span id="t-interval-custom-wrap" class="custom-interval-wrap" hidden>
+                  <input id="t-interval-custom" type="number" min="0.5" max="720" step="any" value="8">
+                  <span data-t="hoursUnit">小时</span>
+                </span>
+              </div>
+            </div>
+            <label>
+              <span data-t="sampleStrategyLabel">采样策略</span>
+              <select id="t-sample-strategy">
+                <option value="standard_3" selected>标准 3 轮（标定置信度）</option>
+                <option value="adaptive_1_to_3">省额度自升级（1 轮一致即过，异常补 3 轮）</option>
+                <option value="fast_1">快速 1 轮（最省额度）</option>
               </select>
             </label>
           </div>
