@@ -24,7 +24,7 @@
 
 ### 1.3 手上的 `unified_bank.json` 与数据加载
 
-`C:\Users\Remme\Downloads\unified_bank.json`（19.4 MB）包含 84 个模型 / 17 个家族的指纹参考（36 组 × 355 维，最小有效整数 80，推荐 3 轮；1/2/3 轮 CV 标定准确率约 76% / 85% / 89%），但**缺少 `shared_detector.bin`（约 7 MB）**，单独使用无法完成打分。
+`%USERPROFILE%\Downloads\unified_bank.json`（19.4 MB）包含 84 个模型 / 17 个家族的指纹参考（36 组 × 355 维，最小有效整数 80，推荐 3 轮；1/2/3 轮 CV 标定准确率约 76% / 85% / 89%），但**缺少 `shared_detector.bin`（约 7 MB）**，单独使用无法完成打分。
 
 **决策：默认使用 `loadDetector()` 在线下载并缓存**（按顺序尝试 `https://lm.ikale.io/data/` 与国内镜像 `https://cdn.jsdmirror.com/npm/lmfpd-data@latest/`，下载约 3.6 MB 压缩数据并缓存至 `<OS cache>/lmfpd/data.bin`，默认 `ttl` 为 86400 秒后台刷新）。
 **可选离线模式**：将 `unified_bank.json` 与 `shared_detector.bin` 放入同一目录，传 `loadDetector({ source: './data' })` 即可完全离线加载（待 §9 确认是否纳入首版）。
@@ -112,8 +112,8 @@ magpie-fingerprint/
 
 ### 3.3 本机可参考模板
 
-- **壳页与桥接**：`C:\Users\Remme\.config\magpie\plugins\node_modules\@magpie-community\page-usage\`（`magpie.ready`、`magpie.onTheme`、`magpie.options`、`package.json` 的 `magpie.page` 结构）
-- **`page.service` + 回环安全**：`C:\Users\Remme\.config\magpie\plugins\node_modules\@magpie-community\gateway-nowledge-mem\`（`service.mjs` 的 `server()` 入口、`Host`/`Origin`/`TOKEN` 防护、宿主重启后的单次 `reauth` 机制、`page/settings.js` 的 `window.magpie.service` 跳转）
+- **壳页与桥接**：`%USERPROFILE%\.config\magpie\plugins\node_modules\@magpie-community\page-usage\`（`magpie.ready`、`magpie.onTheme`、`magpie.options`、`package.json` 的 `magpie.page` 结构）
+- **`page.service` + 回环安全**：`%USERPROFILE%\.config\magpie\plugins\node_modules\@magpie-community\gateway-nowledge-mem\`（`service.mjs` 的 `server()` 入口、`Host`/`Origin`/`TOKEN` 防护、宿主重启后的单次 `reauth` 机制、`page/settings.js` 的 `window.magpie.service` 跳转）
 
 ---
 
@@ -352,5 +352,5 @@ try {
 - `analysis.decision`：`scored` | `partial` | `unscorable` | `not_model`（4 种）
 - CLI 调试参考：`npx lmfpd@latest -b <baseurl> -k <key> -m <model> --json`
 - 参考库：84 模型 / 17 家族，355 维，最少 80 个有效整数；1/2/3 轮 CV 标定准确率 76% / 85% / 89%
-- 本机 Magpie：`0.1.6343`，网关 `127.0.0.1:3425`，配置目录 `C:\Users\Remme\.config\magpie`
-- 本机运行时：Node `v24.20.0`；Magpie 内置 Bun 已就绪并运行中（`C:\Users\Remme\.cache\magpie\bun\1.4.5\magpie-bun.exe`，v1.4.5，满足 SDK `>=1.4.4` 要求）
+- 本机 Magpie：`0.1.6343`，网关 `127.0.0.1:3425`，配置目录 `%USERPROFILE%\.config\magpie`
+- 本机运行时：Node `v24.20.0`；Magpie 内置 Bun 已就绪并运行中（`%USERPROFILE%\.cache\magpie\bun\1.4.5\magpie-bun.exe`，v1.4.5，满足 SDK `>=1.4.4` 要求）
