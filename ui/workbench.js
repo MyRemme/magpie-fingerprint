@@ -1,3 +1,9 @@
+import { findClaimedInBank } from "./models.mjs";
+import {
+  endpointOrigin, externalCredentials, historyPath, parseBatchExternalKeys, refreshMessage, sampleRoutingSummary,
+  sampleExplanation, samplePresentation, syncCredentialOrigin, candidateExplanation, fmtPct, verdictExplanation,
+} from "./workbench-helpers.js";
+
 (() => {
   const $ = (id) => document.getElementById(id);
   const token = document.querySelector('meta[name="fp-token"]')?.content || "";
@@ -60,7 +66,9 @@
   let sourceMode = "magpie";
   let targetDialogMode = "magpie";
   let historySourceFilter = "all";
-  let historyAccountFilter = { key: "", label: "" };
+  let historyAccountFilter = null;
+  let historyRequest = 0;
+  let pendingHistoryDelete = null;
   let catalog = { providers: [], totalModels: 0, accountsAvailable: false };
   let selectedModelId = "";
   let detectAccountMode = "single"; // 'single' | 'batch'
@@ -68,6 +76,9 @@
   let selectedBatchAccountPins = new Set();
   let lastAccountProviderId = "";
   let extKeyMode = "single"; // 'single' | 'batch'
+  let externalOrigin = "";
+  let probeRevision = 0;
+  let targetOrigin = "";
   let selectedBatchResultIndex = -1;
   let targetAccountMode = "default"; // 'default' | 'all_enabled' | 'specific'
   let targetSelectedPins = new Set();
@@ -92,6 +103,8 @@
   let savedScheduleSnapshot = null;
   let cachedTargets = [];
   let bankModels = [];
+  let bankBuiltAt = null;
+  const bankMatches = new Map();
   let dpapiSupported = true;
   let healthState = null;
   let lastExportText = "";
@@ -123,6 +136,7 @@
       targetParallel: "样本并发数",
       autoRetryLabel: "失败样本自动补测 1 次",
       bankInSet: "参考库已收录",
+      bankVersionGroup: "参考库有同型号版本",
       bankOutOfSet: "库外模型（仅相近参考）",
       notifyOnErrorLabel: "渠道报错（HTTP 错误/超时/断连）时也发送告警",
       alertCooldownLabel: "定时巡检相同异常冷却（分钟，0 为不去重）",
@@ -164,7 +178,9 @@
       filterManual: "手动",
       filterAuto: "自动",
       exportJson: "导出 JSON",
-      clearHistory: "清空",
+      clearHistory: "删除筛选结果",
+      clearHistoryTitle: "确认删除历史记录",
+      confirmDelete: "确认删除",
       prefsTitle: "参考库与告警设置",
       prefsSub: "配置 Dubias 参考库更新策略、本地离线兜底目录、跨平台桌面通知与 Webhook 推送。",
       bankSectionTitle: "Dubias 指纹参考库",
@@ -173,8 +189,8 @@
       offlineDirLabel: "本地离线目录（可选，需含 unified_bank.json 与 shared_detector.bin）",
       notifySectionTitle: "异常桌面告警",
       testToast: "测试桌面通知",
-      toastEnabledLabel: "检出疑似降级、跨家族替换或非模型输出时发送系统桌面通知（Windows / macOS / Linux）",
-      prefsFootNote: "在线失败时会自动无感回退本地缓存，不阻断检测。",
+      toastEnabledLabel: "指定版本不符、型号不同、疑似跨家族替换或非模型输出时发送桌面通知（Windows / macOS / Linux）",
+      prefsFootNote: "关闭联网检查后仅使用本地数据。如无可用参考库，请配置离线目录或手动联网更新。",
       metaVersion: "版本",
       metaLicense: "许可证",
       metaServicePort: "服务端口",
@@ -208,8 +224,11 @@
       exportSub: "不包含任何 API Key 或凭据密文。",
       copyJson: "复制 JSON",
       downloadFile: "下载文件",
-      verdict_match: "一致",
-      verdict_family_mismatch: "同家族异型号（疑似降级/变体）",
+      verdict_match: "型号一致",
+      verdict_version_match: "型号一致，识别到日期版本",
+      verdict_version_mismatch: "版本差异",
+      verdict_version_unconfirmed: "证据不足，无法确认指定版本",
+      verdict_family_mismatch: "同家族异型号",
       verdict_mismatch: "跨家族不一致（疑似模型替换）",
       verdict_out_of_set: "库外模型（仅展示最接近参考）",
       verdict_insufficient: "证据不足 / 不可判定",
@@ -237,7 +256,7 @@
       pinnedOk: "已添加到定时体检清单。",
       savedSchedule: "调度设置已保存。",
       savedPrefs: "参考库与通知设置已保存。",
-      bankRefreshed: "参考库已更新：",
+      bankUpdating: "正在联网加载参考库…",
       toastSending: "正在发送 Windows 桌面测试通知…",
       toastSent: "已发送 Windows 桌面测试通知。",
       toastFailed: "桌面通知发送失败，请检查 Windows 通知设置。",
@@ -246,9 +265,10 @@
       state_queued: "排队中",
       state_waiting: "等待响应",
       state_streaming: "生成中",
-      state_complete: "完成",
-      state_truncated: "已截断",
-      state_failed: "中断",
+      state_complete: "采样完成",
+      state_valid: "有效采样",
+      state_limited: "输出受限",
+      state_failed: "采样失败",
       state_cancelled: "已取消",
       job_running: "检测中",
       job_done: "已完成",
@@ -260,7 +280,8 @@
       probeMiss: "未找到可用协议，请检查地址与密钥。",
       running: "检测进行中，正在等待模型生成数字样本…",
       cancelled: "已取消检测。",
-      respModelWarn: "上游响应体返回的 response_model 与声称不一致：",
+      probeAuthFailed: "鉴权失败，请检查当前密钥和访问权限。",
+      probeRateLimited: "服务限流，请稍后重试。",
       magpieAuthTag: "Magpie",
       accountSelectorLabel: "账号 / 密钥",
       accountSingleMode: "单账号",
@@ -271,6 +292,20 @@
       clearAccounts: "清空",
       singleKeyMode: "单密钥",
       batchKeyMode: "多密钥批量",
+      batchKeyHelp: "每行一把密钥。密钥中间有等号时，请在行首加上 Bearer 和一个空格。",
+      batchLabels: "识别「标签=sk-...」格式（标签会写入历史和通知）",
+      probeKey: "用于探测协议的密钥",
+      chooseProbeKey: "请选择探测用密钥",
+      invalidKey: "存在格式无效的密钥，请检查各行。",
+      ambiguousKey: "无法区分标签和密钥。使用「标签=sk-...」时请勾选标签选项。保留整行密钥请在行首加上 Bearer 和一个空格。",
+      originChanged: "服务地址已变更，已清除旧密钥。请重新输入。",
+      targetOriginChange: "服务地址已变更，请重新填写新地址的凭据。",
+      adaptiveDescription: "首轮排名相符时停止（未校准），否则补至 3 轮",
+      fastPass: "首轮排名相符，未校准",
+      catalog_unsupported: "网关不支持账号列表，已跳过",
+      catalog_forbidden: "无权读取账号列表，已跳过",
+      catalog_unavailable: "账号列表暂不可用，已跳过",
+      catalog_no_accounts: "没有符合条件的账号，已跳过",
       multiKeyPoolMode: "多密钥池",
       targetAccountScope: "账号 / 密钥轮询范围",
       accScopeDefault: "默认路由",
@@ -284,7 +319,7 @@
       strategy_adaptive_1_to_3: "省额度 1→3",
       strategy_fast_1: "快速 1 轮",
       needSelectAccounts: "请至少勾选 1 个账号/密钥后再开始检测。",
-      needExternalKeys: "请至少输入 1 把有效的 API Key（每行一把，支持 标签=sk-xxx）。",
+      needExternalKeys: "请至少输入一把有效密钥。",
       intervalCustomOpt: "自定义…",
       intervalFollowDefault: "跟随默认周期",
       hoursUnit: "小时",
@@ -315,6 +350,7 @@
       targetParallel: "Sample Concurrency",
       autoRetryLabel: "Auto-retry failed sample once",
       bankInSet: "In Reference Bank",
+      bankVersionGroup: "Related snapshots in bank",
       bankOutOfSet: "Out-of-Set (closest ref only)",
       notifyOnErrorLabel: "Also alert on channel errors (HTTP error / timeout)",
       alertCooldownLabel: "Scheduled alert dedup cooldown (min, 0 = off)",
@@ -356,7 +392,9 @@
       filterManual: "Manual",
       filterAuto: "Auto",
       exportJson: "Export JSON",
-      clearHistory: "Clear",
+      clearHistory: "Delete matching records",
+      clearHistoryTitle: "Confirm history deletion",
+      confirmDelete: "Delete",
       prefsTitle: "Reference Bank & Alert Settings",
       prefsSub: "Configure online-first bank updates, offline fallback, desktop notifications, and Webhook push.",
       bankSectionTitle: "Dubias Reference Bank",
@@ -365,8 +403,8 @@
       offlineDirLabel: "Local offline directory (unified_bank.json + shared_detector.bin)",
       notifySectionTitle: "Desktop Anomaly Alerts",
       testToast: "Test Notification",
-      toastEnabledLabel: "Send system desktop notification (Windows / macOS / Linux) on suspected downgrade or substitution",
-      prefsFootNote: "Offline fallback keeps detection working seamlessly without network.",
+      toastEnabledLabel: "Notify on version or model differences, suspected substitution, or non-model output (Windows / macOS / Linux)",
+      prefsFootNote: "With online checks off, only local data is used. Set an offline directory or refresh manually if the bank is missing.",
       metaVersion: "Version",
       metaLicense: "License",
       metaServicePort: "Service Port",
@@ -400,8 +438,11 @@
       exportSub: "Contains zero API keys or secret ciphertexts.",
       copyJson: "Copy JSON",
       downloadFile: "Download",
-      verdict_match: "Consistent",
-      verdict_family_mismatch: "Same Family, Different Variant (Suspected Downgrade)",
+      verdict_match: "Model matches",
+      verdict_version_match: "Model matches a dated snapshot",
+      verdict_version_mismatch: "Version difference",
+      verdict_version_unconfirmed: "Insufficient evidence for the specified version",
+      verdict_family_mismatch: "Same family, different model",
       verdict_mismatch: "Cross-Family Mismatch (Suspected Substitution)",
       verdict_out_of_set: "Out-of-Set Model (Closest Reference Only)",
       verdict_insufficient: "Insufficient Evidence / Inconclusive",
@@ -429,7 +470,7 @@
       pinnedOk: "Added to scheduled health checks.",
       savedSchedule: "Schedule saved.",
       savedPrefs: "Bank & alert settings saved.",
-      bankRefreshed: "Reference bank updated: ",
+      bankUpdating: "Loading the reference bank online…",
       toastSending: "Sending test Windows Toast…",
       toastSent: "Test Windows Toast sent.",
       toastFailed: "Failed to send desktop notification. Check Windows notification settings.",
@@ -438,9 +479,10 @@
       state_queued: "Queued",
       state_waiting: "Waiting",
       state_streaming: "Streaming",
-      state_complete: "Complete",
-      state_truncated: "Truncated",
-      state_failed: "Failed",
+      state_complete: "Sample complete",
+      state_valid: "Valid sample",
+      state_limited: "Output limit reached",
+      state_failed: "Sampling failed",
       state_cancelled: "Cancelled",
       job_running: "Running",
       job_done: "Done",
@@ -452,7 +494,8 @@
       probeMiss: "No compatible protocol found.",
       running: "Running, waiting for model number samples…",
       cancelled: "Cancelled.",
-      respModelWarn: "Upstream response_model differs from claimed:",
+      probeAuthFailed: "Authentication failed. Check the selected key and permissions.",
+      probeRateLimited: "Rate limited. Please try again later.",
       magpieAuthTag: "Magpie",
       accountSelectorLabel: "Account / Key",
       accountSingleMode: "Single",
@@ -463,6 +506,20 @@
       clearAccounts: "Clear",
       singleKeyMode: "Single Key",
       batchKeyMode: "Multi-Key Batch",
+      batchKeyHelp: "One key per line. Prefix keys containing internal equals signs with Bearer and a space.",
+      batchLabels: "Parse label=sk-... (labels appear in history and alerts)",
+      probeKey: "Key for protocol probe",
+      chooseProbeKey: "Select a key to probe",
+      invalidKey: "Invalid API key. Check each line.",
+      ambiguousKey: "For label=sk-... enable label parsing. To keep the entire key, prefix it with Bearer and a space.",
+      originChanged: "Endpoint changed. Previous keys cleared. Enter credentials for this service.",
+      targetOriginChange: "Endpoint changed. Re-enter credentials for the new service.",
+      adaptiveDescription: "Stop on a matching first rank (uncalibrated), otherwise run 3 samples",
+      fastPass: "First rank matches, uncalibrated",
+      catalog_unsupported: "Skipped. Gateway does not support account lists.",
+      catalog_forbidden: "Skipped. Account list access denied.",
+      catalog_unavailable: "Skipped. Account list temporarily unavailable.",
+      catalog_no_accounts: "Skipped. No eligible accounts.",
       multiKeyPoolMode: "Multi-Key Pool",
       targetAccountScope: "Account / Key Scope",
       accScopeDefault: "Default Route",
@@ -476,7 +533,7 @@
       strategy_adaptive_1_to_3: "Adaptive 1→3",
       strategy_fast_1: "Fast 1",
       needSelectAccounts: "Select at least one account/key to detect.",
-      needExternalKeys: "Enter at least one valid API key (one per line, optional label=sk-xxx).",
+      needExternalKeys: "Enter at least one valid API key.",
       intervalCustomOpt: "Custom…",
       intervalFollowDefault: "Follow Default",
       hoursUnit: "h",
@@ -496,10 +553,6 @@
       .replace(/"/g, "&quot;");
   }
 
-  function fmtPct(p) {
-    return typeof p === "number" ? `${(p * 100).toFixed(1)}%` : "—";
-  }
-
   function fmtTime(iso) {
     if (!iso) return "—";
     try {
@@ -509,45 +562,13 @@
     }
   }
 
-  function normalizeModelNameClient(raw) {
-    if (typeof raw !== "string") return "";
-    let s = raw.trim().toLowerCase();
-    if (!s) return "";
-    const slashIdx = s.lastIndexOf("/");
-    if (slashIdx >= 0 && slashIdx < s.length - 1) s = s.slice(slashIdx + 1);
-    s = s.replace(/^(?:global|us|eu|ap|cn|sg):/i, "");
-    s = s.replace(/:[a-z0-9._-]+$/i, "");
-    s = s.replace(/\([^)]*\)/g, "");
-    s = s.replace(/[._\s]+/g, "-").replace(/-+/g, "-").replace(/^-|-$/g, "");
-    return s;
-  }
-
-  function stripSuffixClient(norm) {
-    return norm
-      .replace(/-(?:20\d{2}-?\d{2}-?\d{2})$/, "")
-      .replace(/-(?:\d{4})$/, "")
-      .replace(/-(?:sg|us|eu|cn|global|latest|basic)$/, "");
-  }
-
-  function modelsMatchClient(a, b) {
-    const na = normalizeModelNameClient(a);
-    const nb = normalizeModelNameClient(b);
-    if (!na || !nb) return false;
-    if (na === nb) return true;
-    return stripSuffixClient(na) === stripSuffixClient(nb);
-  }
-
   function matchModelInBankClient(claimedModel, claimedDisplayName = "") {
     if (!bankModels.length) return { loaded: false, matched: null };
-    const candidates = [claimedModel, claimedDisplayName].filter(Boolean);
-    for (const cand of candidates) {
-      for (const item of bankModels) {
-        if (modelsMatchClient(cand, item.model) || modelsMatchClient(cand, item.display_name)) {
-          return { loaded: true, matched: item };
-        }
-      }
+    const key = JSON.stringify([claimedModel, claimedDisplayName]);
+    if (!bankMatches.has(key)) {
+      bankMatches.set(key, findClaimedInBank(claimedModel, bankModels, claimedDisplayName));
     }
-    return { loaded: true, matched: null };
+    return { loaded: true, matched: bankMatches.get(key) };
   }
 
   function renderBankCoverageBadgeHtml(claimedModel, claimedDisplayName = "") {
@@ -555,6 +576,7 @@
     const check = matchModelInBankClient(claimedModel, claimedDisplayName);
     if (!check.loaded) return "";
     if (check.matched) {
+      if (check.matched.versionGroup) return `<span class="tag info">${escapeHtml(t("bankVersionGroup"))}</span>`;
       const label = check.matched.display_name || check.matched.model;
       return `<span class="tag ok" title="${escapeHtml(`${t("bankInSet")}: ${label}`)}">${escapeHtml(t("bankInSet"))}</span>`;
     }
@@ -593,12 +615,24 @@
       const data = await apiFetch(`/api/bank/models${reload ? "?reload=1" : ""}`);
       if (Array.isArray(data?.models)) {
         bankModels = data.models;
+        bankBuiltAt = data.builtAt;
+        bankMatches.clear();
         renderTrigger();
         renderExternalBankBadge();
         if (!$("model-popover").hidden) renderPopover();
       }
     } catch {
       // non-fatal
+    }
+  }
+
+  async function syncActiveBank() {
+    try {
+      const { detector } = await apiFetch("/api/health");
+      updateBankStatusPill(detector);
+      if (detector?.loaded && (!bankModels.length || detector.builtAt !== bankBuiltAt)) await loadBankModels(true);
+    } catch {
+      // A completed result still carries its own bank version.
     }
   }
 
@@ -843,17 +877,20 @@
     const label = $("bank-label");
     if (!detector || !detector.loaded) {
       dot.className = "dot";
-      label.textContent = lang === "zh" ? "参考库待加载（首次检测自动拉新）" : "Bank ready on first check";
+      label.textContent = lang === "zh" ? "参考库待加载" : "Bank not loaded";
       return;
     }
     const day = detector.builtAt ? detector.builtAt.slice(0, 10) : "loaded";
     const srcMap = {
-      online: lang === "zh" ? "在线最新" : "Online",
+      online: lang === "zh" ? "联网加载" : "Online",
       cache: lang === "zh" ? "本地缓存" : "Cache",
       offline_dir: lang === "zh" ? "离线目录" : "Offline",
     };
-    dot.className = `dot ${detector.sourceKind === "online" ? "ok" : "warn"}`;
-    label.textContent = `${lang === "zh" ? "参考库" : "Bank"} ${day} · ${srcMap[detector.sourceKind] || detector.sourceKind}`;
+    dot.className = `dot ${detector.sourceKind === "online" && !detector.lastError ? "ok" : "warn"}`;
+    const origin = detector.lastError && detector.sourceKind === "online"
+      ? (lang === "zh" ? "上次加载" : "Previous load")
+      : srcMap[detector.sourceKind] || detector.sourceKind;
+    label.textContent = `${lang === "zh" ? "参考库" : "Bank"} ${day} · ${origin}`;
   }
 
   function reloadForFreshToken() {
@@ -1133,6 +1170,7 @@
 
   function setSourceMode(mode) {
     sourceMode = mode;
+    resetProbe();
     $("source-mode-seg").querySelectorAll("button").forEach((b) => {
       b.setAttribute("aria-selected", String(b.dataset.mode === mode));
     });
@@ -1163,6 +1201,8 @@
     });
     if ($("e-single-key-wrap")) $("e-single-key-wrap").hidden = extKeyMode !== "single";
     if ($("e-multi-key-wrap")) $("e-multi-key-wrap").hidden = extKeyMode !== "batch";
+    if (extKeyMode === "batch") refreshProbeKeys();
+    else resetProbe();
   }
 
   $("e-key-mode-seg")?.addEventListener("click", (e) => {
@@ -1170,31 +1210,52 @@
     if (btn) setExtKeyMode(btn.dataset.kmode);
   });
 
-  function parseBatchExternalKeys(rawText) {
-    const lines = String(rawText || "")
-      .split(/\r?\n/)
-      .map((s) => s.trim())
-      .filter(Boolean);
-    const out = [];
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i];
-      let label = "";
-      let apiKey = line;
-      const eqIdx = line.indexOf("=");
-      if (eqIdx > 0 && !line.startsWith("sk-") && !line.startsWith("Bearer ")) {
-        label = line.slice(0, eqIdx).trim();
-        apiKey = line.slice(eqIdx + 1).trim();
-      }
-      apiKey = apiKey.replace(/^Bearer\s+/i, "").trim();
-      if (!apiKey) continue;
-      out.push({
-        id: `manual-key-${out.length + 1}`,
-        label: label || `Key #${out.length + 1}`,
-        apiKey,
-      });
-    }
-    return out;
+  function resetProbe() {
+    probeRevision++;
+    $("probe-msg").hidden = true;
+    $("btn-probe").disabled = extKeyMode === "batch" && !$("e-probe-key").value;
   }
+
+  function refreshProbeKeys() {
+    const select = $("e-probe-key");
+    const error = $("batch-key-error");
+    error.hidden = true;
+    select.replaceChildren(new Option(t("chooseProbeKey"), ""));
+    try {
+      const keys = parseBatchExternalKeys($("e-apikeys-batch").value, $("e-use-labels").checked);
+      keys.forEach((key, i) => select.add(new Option(`${i + 1} · ${key.label}`, String(i))));
+    } catch (err) {
+      error.textContent = t(err.message);
+      error.hidden = false;
+    }
+    resetProbe();
+  }
+
+  // Bind both input modes to the same service. Changing origins also invalidates a pending probe.
+  function syncExternalOrigin() {
+    const { origin, cleared } = syncCredentialOrigin(externalOrigin, $);
+    externalOrigin = origin;
+    if (cleared) {
+      refreshProbeKeys();
+      showMsg(t("originChanged"), "warn");
+      return false;
+    }
+    return true;
+  }
+
+  function readExternalCredentials(probe = false) {
+    if (!syncExternalOrigin()) throw new Error("originChanged");
+    return externalCredentials(extKeyMode, $, probe);
+  }
+
+  $("e-baseurl").addEventListener("input", () => {
+    if (syncExternalOrigin()) resetProbe();
+  });
+  $("e-apikeys-batch").addEventListener("input", refreshProbeKeys);
+  $("e-use-labels").addEventListener("change", refreshProbeKeys);
+  $("e-probe-key").addEventListener("change", resetProbe);
+  $("e-apikey").addEventListener("input", resetProbe);
+  $("e-model").addEventListener("input", resetProbe);
 
   function formatAccountOptionText(acc) {
     const parts = [acc.label || acc.pin];
@@ -1799,6 +1860,8 @@
 
   // --- Probe & Detect ---
   $("btn-probe").addEventListener("click", async () => {
+    if (sourceMode !== "external") return;
+    const revision = ++probeRevision;
     const msg = $("probe-msg");
     msg.hidden = false;
     msg.textContent = t("probing");
@@ -1809,15 +1872,18 @@
         body: {
           sourceMode: "external",
           baseUrl: $("e-baseurl").value,
-          apiKey: $("e-apikey").value,
+          ...readExternalCredentials(true),
           model: $("e-model").value,
           effort: resolveEffectiveEffort(null),
           serviceTier: $("a-service-tier")?.value || "",
         },
       });
+      if (revision !== probeRevision) return;
       if (data.detectedApi) {
         $("e-api").value = data.detectedApi;
         msg.textContent = `${t("probeHit")}${data.detectedApi}`;
+      } else if (data.reason === "authentication" || data.reason === "rate_limited") {
+        msg.textContent = t(data.reason === "authentication" ? "probeAuthFailed" : "probeRateLimited");
       } else {
         const detail = (data.attempts || [])
           .map((a) => `${a.api}:${a.status || a.error || "err"}`)
@@ -1825,9 +1891,9 @@
         msg.textContent = `${t("probeMiss")} (${detail})`;
       }
     } catch (err) {
-      msg.textContent = err.message;
+      if (revision === probeRevision) msg.textContent = t(err.message);
     } finally {
-      $("btn-probe").disabled = false;
+      if (revision === probeRevision) $("btn-probe").disabled = false;
     }
   });
 
@@ -1883,31 +1949,21 @@
         }
       }
     } else {
-      body = {
-        sourceMode: "external",
-        baseUrl: $("e-baseurl").value,
-        apiKey: $("e-apikey").value,
-        model: $("e-model").value,
-        api: $("e-api").value,
-        effort: resolveEffectiveEffort(null),
-        serviceTier: $("a-service-tier")?.value || "",
-        count: quickCount,
-        timeout: Number($("a-timeout").value || 120),
-      };
-      if (extKeyMode === "batch") {
-        const parsedKeys = parseBatchExternalKeys($("e-apikeys-batch")?.value || "");
-        if (!parsedKeys.length) {
-          showMsg(t("needExternalKeys"), "warn");
-          return;
-        }
-        if (parsedKeys.length === 1) {
-          body.apiKey = parsedKeys[0].apiKey;
-          body.credentialId = parsedKeys[0].id;
-          body.credentialLabel = parsedKeys[0].label;
-        } else {
-          body.keys = parsedKeys;
-          delete body.apiKey;
-        }
+      try {
+        body = {
+          sourceMode: "external",
+          baseUrl: $("e-baseurl").value,
+          ...readExternalCredentials(),
+          model: $("e-model").value,
+          api: $("e-api").value,
+          effort: resolveEffectiveEffort(null),
+          serviceTier: $("a-service-tier")?.value || "",
+          count: quickCount,
+          timeout: Number($("a-timeout").value || 120),
+        };
+      } catch (err) {
+        showMsg(t(err.message), "warn");
+        return;
       }
     }
 
@@ -2042,15 +2098,25 @@
         showMsg(err.message, "danger");
       }
     } else {
-      const parsedKeys = extKeyMode === "batch" ? parseBatchExternalKeys($("e-apikeys-batch")?.value || "") : [];
+      if (!syncExternalOrigin()) return;
+      let parsedKeys = [];
+      if (extKeyMode === "batch") {
+        try {
+          parsedKeys = parseBatchExternalKeys($("e-apikeys-batch").value, $("e-use-labels").checked);
+        } catch (err) {
+          showMsg(t(err.message), "warn");
+          return;
+        }
+      }
       openTargetDialog(null, "external");
       $("t-baseurl").value = $("e-baseurl").value;
+      targetOrigin = endpointOrigin($("t-baseurl").value);
       $("t-model").value = $("e-model").value;
       $("t-api").value = $("e-api").value;
       $("t-effort").value = $("a-effort").value;
       if ($("t-service-tier")) $("t-service-tier").value = $("a-service-tier")?.value || "";
       if ($("t-timeout")) $("t-timeout").value = $("a-timeout").value || "120";
-      if (parsedKeys.length >= 2) {
+      if (parsedKeys.length > 0) {
         setTargetCredMode("multi");
         targetCredDrafts = parsedKeys.map((k) => ({
           id: "",
@@ -2077,6 +2143,85 @@
     return (I18N[lang] && I18N[lang][key]) || (I18N.en && I18N.en[key]) || String(state || "");
   }
 
+  function sampleBadge(sample, id, canRetry = false) {
+    const { state, tone } = samplePresentation(sample);
+    const label = escapeHtml(sampleStateLabel(state));
+    const why = sampleExplanation(sample, lang, canRetry);
+    if (!why) return `<span class="tag ${tone}">${label}</span>`;
+    return `<span class="tag ${tone} sample-status" tabindex="0" aria-describedby="${id}">${label}</span>
+      <span class="workbench-tip sample-tip" id="${id}" role="tooltip" hidden>
+        <strong><span class="dot ${tone}"></span>${label}</strong>${escapeHtml(why)}
+      </span>`;
+  }
+
+  // Cards, rows and progress tiles are replaced as results arrive. Delegate
+  // hover and focus once so new entries always get the same interaction.
+  let openTip = null;
+  let nextTipId = 0;
+  function hideTip() {
+    if (openTip) openTip.hidden = true;
+    openTip = null;
+  }
+
+  function explanationTip(title, tone, lines, id = `explanation-${++nextTipId}`) {
+    return {
+      attrs: `data-tip tabindex="0" aria-describedby="${id}"`,
+      html: `<span class="workbench-tip verdict-tip" id="${id}" role="tooltip" hidden>
+        <strong><span class="dot ${tone}"></span>${escapeHtml(title)}</strong>
+        ${lines.map(line => `<span class="tip-line">${escapeHtml(line)}</span>`).join("")}
+      </span>`,
+    };
+  }
+
+  function verdictTip(v, analysis, id) {
+    const details = {
+      ...v,
+      topModel: v.topModel ?? analysis?.prediction,
+      probability: v.probability ?? analysis?.probability,
+      usedOutputs: v.usedOutputs ?? analysis?.used_outputs,
+      decision: v.decision ?? analysis?.decision,
+    };
+    return explanationTip(verdictLabel(v), verdictTone(v.code, v.severity), verdictExplanation(details, lang), id);
+  }
+
+  function showTip(area) {
+    const badge = area.hasAttribute("data-tip") ? area : area.querySelector(".sample-status");
+    const tip = badge && $(badge.getAttribute("aria-describedby"));
+    if (!tip || tip === openTip) return;
+    hideTip();
+    openTip = tip;
+    tip.hidden = false;
+    const rect = area.getBoundingClientRect();
+    const anchor = area.classList.contains("challenge-head") ? badge.getBoundingClientRect() : rect;
+    const gap = 8;
+    const center = anchor.left + anchor.width / 2;
+    const left = Math.max(gap, Math.min(center - tip.offsetWidth / 2, document.documentElement.clientWidth - tip.offsetWidth - gap));
+    const above = rect.top - tip.offsetHeight - gap;
+    const below = rect.bottom + gap;
+    const top = above >= gap ? above : Math.min(below, window.innerHeight - tip.offsetHeight - gap);
+    tip.style.left = left + "px";
+    tip.style.top = Math.max(gap, top) + "px";
+  }
+
+  const tipArea = ".tile, .challenge-head, [data-tip]";
+  document.addEventListener("pointerover", event => {
+    const area = event.target.closest(tipArea);
+    if (area && !area.contains(event.relatedTarget)) showTip(area);
+  });
+  document.addEventListener("pointerout", event => {
+    const area = event.target.closest(tipArea);
+    if (area && !area.contains(event.relatedTarget)) hideTip();
+  });
+  document.addEventListener("focusin", event => {
+    if (event.target.matches(".sample-status, [data-tip]")) showTip(event.target.closest(tipArea));
+  });
+  document.addEventListener("focusout", hideTip);
+  document.addEventListener("keydown", event => {
+    if (event.key === "Escape") hideTip();
+  });
+  window.addEventListener("resize", hideTip);
+  window.addEventListener("scroll", hideTip, true);
+
   function jobStatusLabel(status) {
     const key = `job_${status}`;
     return (I18N[lang] && I18N[lang][key]) || (I18N.en && I18N.en[key]) || String(status || "");
@@ -2084,11 +2229,40 @@
 
   function verdictTone(code, fallbackSeverity = "") {
     if (code === "match") return "ok";
-    if (code === "family_mismatch" || code === "mismatch" || code === "not_model" || code === "error") {
+    if (code === "version_mismatch" || code === "family_mismatch") return "warn";
+    if (code === "mismatch" || code === "not_model" || code === "error") {
       return "danger";
     }
     if (code === "out_of_set") return "info";
-    return fallbackSeverity || "";
+    return ["ok", "warn", "danger", "info", "muted", "error"].includes(fallbackSeverity) ? fallbackSeverity : "";
+  }
+
+  function verdictLabel(verdict) {
+    const key = ["version_match", "version_unconfirmed"].includes(verdict.reason) ? verdict.reason : verdict.code;
+    return t(`verdict_${key}`);
+  }
+
+  function predictionLabel(v) {
+    return v.reason?.startsWith("version_") ? v.topModel : v.topModelName || v.topModel;
+  }
+
+  function claimLabel(res) {
+    return ["version_mismatch", "version_unconfirmed"].includes(res.verdict?.reason)
+      ? res.verdict.matchedEntry?.model || res.claimedModel
+      : res.claimedDisplayName || res.claimedModel;
+  }
+
+  function lastVerdictHtml(run, withProbability = false) {
+    const code = run?.lastVerdict || (run?.lastStatus === "error" ? "error" : "");
+    if (!code) return "";
+    const v = {
+      topModel: run.lastPrediction, ...run.lastVerdictContext,
+      code, reason: run.lastVerdictReason, probability: run.lastProbability,
+    };
+    const tip = verdictTip(v);
+    const version = v.reason?.startsWith("version_") && run.lastPrediction ? ` · ${run.lastPrediction}` : "";
+    const pct = withProbability && v.probability != null ? `<span class="muted-note" ${tip.attrs}>${fmtPct(v.probability)}</span>` : "";
+    return `<span class="tag ${verdictTone(code)}" ${tip.attrs}>${escapeHtml(verdictLabel(v) + version)}</span>${pct}${tip.html}`;
   }
 
   function renderSamples(samples = [], { allowRetry = Boolean(currentManualJob?.id) } = {}) {
@@ -2097,24 +2271,8 @@
         const exp = s.expected_count || 300;
         const pct = Math.min(100, Math.round(((s.count || 0) / exp) * 100));
         const isInterrupted = s.state === "failed" || s.state === "cancelled";
-        const barCls =
-          s.state === "complete"
-            ? "ok"
-            : isInterrupted
-              ? "bad"
-              : s.state === "truncated"
-                ? "warn"
-                : "";
-        const tagCls =
-          s.state === "complete"
-            ? "ok"
-            : s.state === "failed" || s.state === "cancelled"
-              ? "danger"
-              : s.state === "truncated"
-                ? "warn"
-                : s.state === "streaming" || s.state === "waiting"
-                  ? "info"
-                  : "";
+        const { tone } = samplePresentation(s);
+        const barCls = tone === "danger" ? "bad" : tone;
         const retryBtnHtml =
           allowRetry && isInterrupted
             ? `<button type="button" class="secondary tile-retry-btn" data-retry-sample="${idx}">${escapeHtml(t("retrySample"))}</button>`
@@ -2126,7 +2284,7 @@
               <strong>#${idx + 1}</strong>
               <span class="tile-badges">
                 ${langBadgeHtml(s.language)}
-                <span class="tag ${tagCls}">${escapeHtml(sampleStateLabel(s.state))}</span>
+                ${sampleBadge(s, `progress-tip-${idx}`, Boolean(retryBtnHtml))}
                 ${retryBtnHtml}
               </span>
             </div>
@@ -2185,44 +2343,47 @@
     elapsedTimer = setInterval(update, 500);
   }
 
+  function describeRouting(res) {
+    return sampleRoutingSummary(res.verdict || {}, lang, {
+      pinned: Boolean(res.accountPin),
+      magpie: res.sourceMode === "magpie",
+    });
+  }
+
   function renderDetailedResult(res) {
     if (!res) return;
-    if (res.builtAt) {
-      updateBankStatusPill({ loaded: true, builtAt: res.builtAt, sourceKind: res.bankSource || "online" });
-    }
 
     $("result-section").hidden = false;
     const v = res.verdict || { code: "error", severity: "error" };
     const vTone = verdictTone(v.code, v.severity);
-    const topLabel = v.topModelName || v.topModel || "—";
+    const topLabel = predictionLabel(v) || "—";
     const roundUsageStr = fmtUsageSummary(res.usage);
     const accDisplay = res.accountLabel || res.credentialLabel || res.accountPin || "";
+    const routing = describeRouting(res);
     $("verdict-card").className = `verdict-card ${vTone}`;
     $("verdict-card").innerHTML = `
       <div class="verdict-row">
-        <div class="verdict-title"><span class="dot ${vTone}"></span>${escapeHtml(t(`verdict_${v.code}`))}</div>
+        <div class="verdict-title"><span class="dot ${vTone}"></span>${escapeHtml(verdictLabel(v))}</div>
         <span class="tag ${vTone}">${escapeHtml(fmtPct(v.probability))}</span>
       </div>
       <div class="verdict-meta">
         ${res.providerName ? `<span>${lang === "zh" ? "提供商" : "Provider"}: <code>${escapeHtml(res.providerName)}</code></span>` : ""}
         ${accDisplay ? `<span>${lang === "zh" ? "账号/密钥" : "Account/Key"}: <code>${escapeHtml(accDisplay)}</code></span>` : ""}
-        ${res.routedAccount ? `<span>${lang === "zh" ? "网关实路由" : "Routed"}: <code>${escapeHtml(res.routedAccount)}</code></span>` : ""}
-        <span>${lang === "zh" ? "声称" : "Claimed"}: <code>${escapeHtml(res.claimedDisplayName || res.claimedModel)}</code></span>
+        ${routing.details.map((s) => `<span class="routing-detail">${escapeHtml(s)}</span>`).join("")}
+        <span>${lang === "zh" ? "声称" : "Claimed"}: <code>${escapeHtml(claimLabel(res))}</code></span>
         <span>Top-1: <code>${escapeHtml(topLabel)}</code></span>
         <span>Decision: <code>${escapeHtml(res.analysis?.decision || "none")}</code></span>
+        ${res.builtAt ? `<span>${lang === "zh" ? "评分参考库" : "Scoring bank"} · ${escapeHtml(res.builtAt.slice(0, 10))}</span>` : ""}
         ${res.serviceTier ? `<span>Tier: <code>${escapeHtml(res.serviceTier)}</code></span>` : ""}
         <span>${((res.durationMs || 0) / 1000).toFixed(1)}s</span>
         ${roundUsageStr ? `<span><code>${escapeHtml(roundUsageStr)}</code></span>` : ""}
       </div>
       ${res.error ? `<div class="muted-note" style="margin-top:6px;color:var(--red)">${escapeHtml(res.error)}</div>` : ""}
+      ${verdictTip({ claimedModel: res.claimedModel, ...v }, res.analysis, "verdict-tip").html}
     `;
 
-    if (v.responseModelMismatch && v.responseModels?.length) {
-      $("resp-model-warn").hidden = false;
-      $("resp-model-warn").textContent = `${t("respModelWarn")} ${v.responseModels.join(", ")}`;
-    } else {
-      $("resp-model-warn").hidden = true;
-    }
+    $("resp-model-warn").textContent = routing.warnings.join(" ");
+    $("resp-model-warn").hidden = !routing.warnings.length;
 
     const rows = res.analysis?.topResults || [];
     $("rank-sub").textContent = res.analysis?.used_outputs
@@ -2230,12 +2391,15 @@
       : "";
     $("rank-list").innerHTML = rows
       .map(
-        (r, i) => `
+        (r, i) => {
+          const tip = explanationTip(`#${i + 1} · ${r.model || r.display_name}`, "info", candidateExplanation(r, lang));
+          return `
       <li>
         <span class="m-name">${i + 1}. ${escapeHtml(r.display_name || r.model)}<span class="m-fam">${escapeHtml(r.family_name || r.family)}</span></span>
-        <span class="m-num">${fmtPct(r.probability)} · ${typeof r.score === "number" ? r.score.toFixed(3) : "—"}</span>
+        <span class="m-num" ${tip.attrs}>${fmtPct(r.probability)} · ${typeof r.score === "number" ? r.score.toFixed(3) : "—"}</span>${tip.html}
         <span class="bar"><i style="width:${typeof r.probability === "number" ? Math.max(2, Math.round(r.probability * 100)) : 2}%"></i></span>
-      </li>`,
+      </li>`;
+        },
       )
       .join("");
 
@@ -2247,7 +2411,7 @@
       <div class="challenge-card">
         <div class="challenge-head">
           <strong>#${idx + 1} · ${s.count}/${s.expected_count || "—"} ${s.first_byte_ms != null ? `· TTFB ${Math.round(s.first_byte_ms)}ms` : ""}${uStr ? ` · ${escapeHtml(uStr)}` : ""}</strong>
-          <span class="tile-badges">${langBadgeHtml(s.language)}<span class="tag">${escapeHtml(sampleStateLabel(s.state))}</span></span>
+          <span class="tile-badges">${langBadgeHtml(s.language)}${sampleBadge(s, `challenge-tip-${idx}`)}</span>
         </div>
         ${s.challengePrompt ? `<p class="challenge-prompt">${escapeHtml(s.challengePrompt)}</p>` : ""}
         <pre class="challenge-nums">${escapeHtml(s.parsedText || s.error || "—")}</pre>
@@ -2269,7 +2433,18 @@
         sequence: res.analysis?.sequence ?? null,
         diagnostics: res.analysis?.diagnostics ?? [],
         verdictReason: v.reason,
+        minProbability: v.minProbability,
+        samples: (res.samples || []).map(s => ({
+          sdkState: s.state, displayState: samplePresentation(s).state, outputLimited: s.output_limited,
+          outputLimitReason: s.output_limit_reason,
+        })),
         responseModels: v.responseModels,
+        responseModelStatus: v.responseModelStatus,
+        responseModelCounts: v.responseModelCounts,
+        responseModelMissing: v.responseModelMissing,
+        routedAccountCounts: v.routedAccountCounts,
+        routedAccountMissing: v.routedAccountMissing,
+        routedAccountMismatch: v.routedAccountMismatch,
       },
       null,
       2,
@@ -2292,20 +2467,22 @@
         const showStatusTag = !v?.code && it.status !== "done";
         const stCls =
           it.status === "error" ? "danger" : it.status === "running" ? "info" : "";
-        const topName = it.analysis?.prediction_name || it.analysis?.prediction || "";
+        const topName = (v && predictionLabel(v)) || it.analysis?.prediction_name || it.analysis?.prediction || "";
         const prob = it.analysis?.probability != null ? fmtPct(it.analysis.probability) : "";
+        const tip = v?.code ? verdictTip(v, it.analysis) : null;
         return `
           <div class="batch-row ${isSel ? "selected" : ""}" data-batch-idx="${idx}">
             <div class="batch-row-main">
               <span class="dot ${vTone}"></span>
               <strong style="${vTone === "danger" ? "color:var(--red)" : ""}">${escapeHtml(it.label || it.accountPin || `#${idx + 1}`)}</strong>
               ${showStatusTag ? `<span class="tag ${stCls}">${escapeHtml(jobStatusLabel(it.status))}</span>` : ""}
-              ${v?.code ? `<span class="tag ${vTone}">${escapeHtml(t(`verdict_${v.code}`))}</span>` : ""}
+              ${tip ? `<span class="tag ${vTone}" ${tip.attrs}>${escapeHtml(verdictLabel(v))}</span>${tip.html}` : ""}
+              ${it.result ? describeRouting(it.result).warnings.map((s) => `<span class="routing-detail warn">${escapeHtml(s)}</span>`).join("") : ""}
               ${it.error && !it.analysis ? `<span class="muted-note" style="color:var(--red)">${escapeHtml(String(it.error).slice(0, 90))}</span>` : ""}
             </div>
             <div class="batch-row-right">
               ${topName ? `<code>${escapeHtml(topName)}</code>` : ""}
-              ${prob ? `<span>${escapeHtml(prob)}</span>` : ""}
+              ${prob ? `<span ${tip?.attrs || ""}>${escapeHtml(prob)}</span>` : ""}
             </div>
           </div>
         `;
@@ -2384,9 +2561,12 @@
     const res = job.result;
     if (!res) {
       if (job.error && !isRunning) {
+        $("resp-model-warn").hidden = true;
         $("result-section").hidden = false;
         $("verdict-card").className = "verdict-card error";
-        $("verdict-card").innerHTML = `<div class="verdict-title"><span class="dot error"></span>${escapeHtml(t("verdict_error"))}</div><div class="verdict-meta">${escapeHtml(job.error)}</div>`;
+        const tip = verdictTip({ code: "error", claimedModel: job.claimedModel }, null, "verdict-tip");
+        $("verdict-card").innerHTML = `<div class="verdict-title"><span class="dot error"></span>${escapeHtml(t("verdict_error"))}</div><div class="verdict-meta">${escapeHtml(job.error)}</div>${tip.html}`;
+        $("rank-sub").textContent = "";
         $("rank-list").innerHTML = "";
         $("challenges-box").innerHTML = "";
         $("diag-pre").textContent = job.error;
@@ -2407,12 +2587,15 @@
     const langs = (res.samples || []).map((s) => s.language).filter(Boolean).join("/");
     const usageLine = fmtUsageSummary(res.usage);
     const accDisplay = res.accountLabel || res.credentialLabel || res.accountPin || "";
+    const routing = describeRouting(res);
     const lines = [
       `[Magpie Model Fingerprint] ${new Date().toISOString()}`,
       res.providerName ? `Provider: ${res.providerName} (${res.magpieModelId})` : `Endpoint: ${res.baseUrl} (${res.api})`,
       accDisplay ? `Account/Key: ${accDisplay}` : "",
-      `Claimed: ${res.claimedDisplayName || res.claimedModel}`,
-      `Top-1: ${v.topModelName || v.topModel || "N/A"} (${fmtPct(v.probability)})`,
+      ...routing.details,
+      ...routing.warnings,
+      `Claimed: ${claimLabel(res)}`,
+      `Top-1: ${predictionLabel(v) || "N/A"} (${fmtPct(v.probability)})`,
       `Verdict: ${v.code} (${v.reason || ""})`,
       langs ? `Languages: ${langs}` : "",
       usageLine ? `Usage: ${usageLine}` : "",
@@ -2435,12 +2618,14 @@
   function renderPrefsBankInfo(det) {
     const box = $("prefs-bank-info");
     const built = det?.builtAt || (lang === "zh" ? "尚未加载（点击「立即联网更新」或开始检测时自动拉取）" : "Not loaded yet");
-    const src = det?.sourceKind || "unloaded";
+    const src = det?.lastError && det.sourceKind === "online"
+      ? (lang === "zh" ? "上次加载的版本" : "Previously loaded bank")
+      : det?.sourceKind || "unloaded";
     const checked = det?.lastCheckedAt ? fmtTime(det.lastCheckedAt) : "—";
     box.innerHTML = `
       <div><strong>${lang === "zh" ? "参考库构建时间" : "Built At"}:</strong> <code>${escapeHtml(built)}</code></div>
       <div><strong>${lang === "zh" ? "当前来源" : "Source"}:</strong> <code>${escapeHtml(src)}</code> · ${lang === "zh" ? "上次检查" : "Checked"}: ${escapeHtml(checked)}</div>
-      ${det?.lastError ? `<div style="color:var(--amber)">${lang === "zh" ? "上次联网提示（已自动兜底）" : "Last online note"}: ${escapeHtml(det.lastError)}</div>` : ""}
+      ${det?.lastError ? `<div style="color:var(--amber)">${lang === "zh" ? "上次加载提示" : "Last load message"}: ${escapeHtml(det.lastError)}</div>` : ""}
     `;
   }
 
@@ -2475,7 +2660,9 @@
   $("btn-refresh-bank-now").addEventListener("click", async () => {
     const btn = $("btn-refresh-bank-now");
     btn.disabled = true;
-    $("prefs-msg").hidden = true;
+    $("prefs-msg").hidden = false;
+    $("prefs-msg").className = "inline-msg";
+    $("prefs-msg").textContent = t("bankUpdating");
     try {
       const data = await apiFetch("/api/bank/refresh", {
         method: "POST",
@@ -2484,8 +2671,9 @@
       renderPrefsBankInfo(data.detector);
       updateBankStatusPill(data.detector);
       loadBankModels(true);
-      $("prefs-msg").textContent = `${t("bankRefreshed")}${data.detector?.builtAt?.slice(0, 10) || "OK"} (${data.detector?.sourceKind})`;
-      $("prefs-msg").className = "inline-msg";
+      const status = refreshMessage(data.detector, lang);
+      $("prefs-msg").textContent = status.text;
+      $("prefs-msg").className = `inline-msg ${status.tone}`.trim();
       $("prefs-msg").hidden = false;
     } catch (err) {
       $("prefs-msg").textContent = err.message;
@@ -2741,33 +2929,35 @@
         ? ` · <span class="tag info">${escapeHtml(jobStatusLabel("running"))}</span>`
         : job.status === "cancelled"
           ? ` · <span class="tag">${escapeHtml(jobStatusLabel("cancelled"))}</span>`
-          : "";
+          : job.status === "error" ? ` · <span class="tag danger">${escapeHtml(t("job_error"))}</span>` : "";
     box.innerHTML =
       `<div><strong>${lang === "zh" ? "体检批次" : "Batch"}</strong>${headerStatus} · ${job.completed}/${job.total} · ${escapeHtml(fmtTime(job.startedAt))}</div>` +
+      (job.error ? `<div class="inline-msg danger">${escapeHtml(job.error)}</div>` : "") +
+      (job.warnings || []).map((w) => `<div class="inline-msg warn">${escapeHtml(w.alias)} · ${escapeHtml(t(`catalog_${w.reason}`))}</div>`).join("") +
       (job.items || [])
         .map((it) => {
-          const vTone = it.verdictCode
-            ? verdictTone(it.verdictCode)
-            : it.status === "error"
-              ? "danger"
-              : "";
+          const code = it.status === "error" ? "error" : it.verdictCode;
+          const v = {
+            topModel: it.prediction, ...it.verdictContext,
+            code, reason: it.verdictReason, probability: it.probability,
+          };
+          const tip = code ? verdictTip(v) : null;
+          const vTone = code ? verdictTone(code) : "";
           const isDanger = vTone === "danger";
           const statusTagHtml =
-            it.verdictCode
-              ? `<span class="tag ${vTone}">${escapeHtml(t(`verdict_${it.verdictCode}`))}</span>`
-              : it.status === "error"
-                ? `<span class="tag danger">${escapeHtml(t("verdict_error"))}</span>`
-                : it.status !== "done"
-                  ? `<span class="tag ${it.status === "running" ? "info" : ""}">${escapeHtml(jobStatusLabel(it.status))}</span>`
-                  : "";
+            tip ? `<span class="tag ${vTone}" ${tip.attrs}>${escapeHtml(verdictLabel(v))}</span>${tip.html}`
+              : it.status !== "done"
+                ? `<span class="tag ${it.status === "running" ? "info" : ""}">${escapeHtml(jobStatusLabel(it.status))}</span>`
+                : "";
           const predHtml =
-            isDanger && it.prediction
-              ? `<span class="muted-note" style="color:var(--red)">→ <code>${escapeHtml(it.prediction)}</code>${it.probability != null ? ` (${escapeHtml(fmtPct(it.probability))})` : ""}</span>`
+            (isDanger || vTone === "warn" || it.verdictReason?.startsWith("version_")) && it.prediction
+              ? `<span class="muted-note" ${tip?.attrs || ""}>→ <code>${escapeHtml(it.prediction)}</code>${it.probability != null ? ` (${escapeHtml(fmtPct(it.probability))})` : ""}</span>`
               : "";
           return `<div class="auto-batch-row ${isDanger ? "is-danger" : ""}">
             <span class="dot ${vTone}"></span>
             <span class="auto-batch-alias">${escapeHtml(it.alias)}</span>
             ${statusTagHtml}
+            ${it.adaptiveStage === "fast_pass" ? `<span class="tag info">${escapeHtml(t("fastPass"))}</span>` : ""}
             ${predHtml}
             ${it.error ? `<span style="color:var(--red)">${escapeHtml(it.error)}</span>` : ""}
           </div>`;
@@ -2872,11 +3062,13 @@
         let subHtml = "";
         if (subEntries.length > 0) {
           let okCount = 0;
+          let versionCount = 0;
           let warnCount = 0;
           let errCount = 0;
           for (const se of subEntries) {
             const vc = se.run?.lastVerdict;
             if (vc === "match") okCount += 1;
+            else if (vc === "version_mismatch") versionCount += 1;
             else if (vc === "family_mismatch" || vc === "mismatch" || vc === "not_model") warnCount += 1;
             else if (vc === "error" || se.run?.lastStatus === "error") errCount += 1;
           }
@@ -2884,6 +3076,7 @@
             lang === "zh" ? `${subEntries.length} 个账号/密钥` : `${subEntries.length} accounts/keys`,
           ];
           if (okCount) summaryParts.push(lang === "zh" ? `${okCount} 正常` : `${okCount} ok`);
+          if (versionCount) summaryParts.push(lang === "zh" ? `${versionCount} 版本差异` : `${versionCount} version differences`);
           if (warnCount) summaryParts.push(lang === "zh" ? `${warnCount} 异常` : `${warnCount} anomaly`);
           if (errCount) summaryParts.push(lang === "zh" ? `${errCount} 报错` : `${errCount} error`);
 
@@ -2898,8 +3091,7 @@
                     ${se.preferred ? `<span class="tag info">${lang === "zh" ? "首选" : "Primary"}</span>` : ""}
                     ${se.plan ? `<span class="tag">${escapeHtml(se.plan)}</span>` : ""}
                     ${!se.enabled ? `<span class="tag">${lang === "zh" ? "未启用" : "OFF"}</span>` : ""}
-                    ${vc ? `<span class="tag ${vCls}">${escapeHtml(t(`verdict_${vc}`))}</span>` : `<span class="muted-note">${lang === "zh" ? "未运行" : "Never"}</span>`}
-                    ${se.run?.lastProbability != null ? `<span class="muted-note">${escapeHtml(fmtPct(se.run.lastProbability))}</span>` : ""}
+                    ${lastVerdictHtml(se.run, true) || `<span class="muted-note">${lang === "zh" ? "未运行" : "Never"}</span>`}
                     ${se.run?.lastRunAt ? `<span class="muted-note">${escapeHtml(fmtTime(se.run.lastRunAt))}</span>` : ""}
                     ${se.run?.lastError && !se.run?.lastPrediction ? `<span class="muted-note" style="color:var(--red)">${escapeHtml(String(se.run.lastError).slice(0, 60))}</span>` : ""}
                   </div>
@@ -2953,13 +3145,7 @@
               ${item.timeout && item.timeout !== 120 ? `<span>${item.timeout}s</span>` : ""}
               ${
                 last
-                  ? `<span>${escapeHtml(fmtTime(last.lastRunAt))}${
-                      last.lastVerdict
-                        ? ` <span class="tag ${verdictTone(last.lastVerdict)}">${escapeHtml(t(`verdict_${last.lastVerdict}`))}</span>`
-                        : last.lastStatus === "error"
-                          ? ` <span class="tag danger">${escapeHtml(t("verdict_error"))}</span>`
-                          : ""
-                    }</span>`
+                  ? `<span>${escapeHtml(fmtTime(last.lastRunAt))} ${lastVerdictHtml(last)}</span>`
                   : ""
               }
             </div>
@@ -2992,7 +3178,8 @@
         showMsg(err.message, "danger");
       }
     } else if (action === "history-account" && akey) {
-      historyAccountFilter = { key: akey, label: alabel || akey };
+      historyAccountFilter = { targetId: id, accountKey: akey, label: `${item.alias} · ${alabel || akey}` };
+      setHistorySource("all");
       switchTab("history");
     } else if (action === "edit") {
       openTargetDialog(item);
@@ -3096,8 +3283,8 @@
       summaryEl.textContent =
         accounts.length === 0
           ? lang === "zh"
-            ? "未检测到独立账号列表，将按默认路由执行。"
-            : "No per-account list exposed; will use default routing."
+            ? "没有可用的账号列表，体检会跳过该目标。需要自动路由时请选择「默认路由」。"
+            : "No account list available. This target will be skipped. Choose Default for automatic routing."
           : lang === "zh"
             ? `当前将自动轮询 ${count} 个账号/密钥（共 ${accounts.length} 个），Magpie 增删账号时自动同步。`
             : `Will auto-poll ${count} of ${accounts.length} accounts/keys, syncing automatically with Magpie.`;
@@ -3287,6 +3474,24 @@
   }
   $("t-auth-type").addEventListener("change", syncTargetAuthFields);
 
+  function syncTargetOrigin() {
+    const next = endpointOrigin($("t-baseurl").value);
+    if (targetOrigin && targetOrigin !== next) {
+      $("t-origin-note").hidden = false;
+      $("t-api-key").value = "";
+      $("t-env-var").value = "";
+      for (const cred of targetCredDrafts) {
+        cred.apiKey = "";
+        cred.envVar = "";
+        cred.configured = false;
+      }
+      renderTargetCredPool();
+      $("t-api-key").placeholder = "sk-...";
+    }
+    targetOrigin = next;
+  }
+  $("t-baseurl").addEventListener("input", syncTargetOrigin);
+
   function openTargetDialog(item = null, forceMode = null) {
     closePopover();
     closeAllCustomSelects();
@@ -3311,7 +3516,9 @@
     setTargetAccountMode(targetAccountMode);
 
     $("t-alias").value = item?.alias || "";
-    $("t-baseurl").value = item?.baseUrl || "";
+    $("t-baseurl").value = mode === "external" ? item?.baseUrl || "" : "";
+    targetOrigin = endpointOrigin($("t-baseurl").value);
+    $("t-origin-note").hidden = true;
     $("t-model").value = item?.model || "";
     $("t-api").value = item?.api || "chat_completions";
     $("t-effort").value = item?.effort || "";
@@ -3327,6 +3534,9 @@
     $("t-auth-type").value = item?.auth?.type === "dpapi" && dpapiSupported ? "dpapi" : "env";
     $("t-env-var").value = item?.auth?.envVar || "";
     $("t-api-key").value = "";
+    $("t-api-key").placeholder = item?.auth?.type === "dpapi" && item.auth.configured
+      ? (lang === "zh" ? "留空保留已存密钥" : "Leave blank to keep saved key")
+      : "sk-...";
     syncTargetAuthFields();
 
     if (item?.credentialMode === "multi" && Array.isArray(item.credentials) && item.credentials.length > 0) {
@@ -3351,6 +3561,11 @@
   $("btn-add-target").addEventListener("click", () => openTargetDialog(null));
   $("btn-close-target").addEventListener("click", () => $("target-dialog").close());
   $("btn-cancel-target").addEventListener("click", () => $("target-dialog").close());
+  $("target-dialog").addEventListener("close", () => {
+    $("t-api-key").value = "";
+    targetCredDrafts = [];
+    $("t-creds-list").replaceChildren();
+  });
 
   async function saveTarget() {
     $("target-error").hidden = true;
@@ -3408,6 +3623,7 @@
         enabled: $("t-enabled").checked,
       };
     } else {
+      syncTargetOrigin();
       const authType = $("t-auth-type").value;
       payload = {
         sourceMode: "external",
@@ -3459,31 +3675,37 @@
   $("btn-save-target").addEventListener("click", saveTarget);
 
   // --- History ---
+  function currentHistoryFilters() {
+    return { source: historySourceFilter, targetId: historyAccountFilter?.targetId, accountKey: historyAccountFilter?.accountKey };
+  }
+
   function syncHistoryAccountFilterChip() {
     const chip = $("hist-account-filter-chip");
     const txt = $("hist-account-filter-text");
     if (!chip || !txt) return;
-    if (historyAccountFilter.key) {
+    if (historyAccountFilter) {
       chip.hidden = false;
-      txt.textContent = `${lang === "zh" ? "账号" : "Account"}: ${historyAccountFilter.label || historyAccountFilter.key}`;
+      txt.textContent = historyAccountFilter.label;
     } else {
       chip.hidden = true;
     }
   }
 
   $("btn-clear-hist-account")?.addEventListener("click", () => {
-    historyAccountFilter = { key: "", label: "" };
+    historyAccountFilter = null;
     loadHistory();
   });
 
   async function loadHistory() {
+    const request = ++historyRequest;
     syncHistoryAccountFilterChip();
     try {
-      const qs = new URLSearchParams({ limit: "100", source: historySourceFilter });
-      if (historyAccountFilter.key) qs.set("accountKey", historyAccountFilter.key);
-      const data = await apiFetch(`/api/history?${qs.toString()}`);
+      const data = await apiFetch(historyPath(currentHistoryFilters()));
+      if (request !== historyRequest) return;
       renderHistory(data.items || []);
     } catch (err) {
+      if (request !== historyRequest) return;
+      $("history-list").replaceChildren();
       showMsg(err.message, "danger");
     }
   }
@@ -3506,10 +3728,12 @@
             : `<span class="tag warn">${lang === "zh" ? "较上次变化" : "Changed"}: ${escapeHtml(prev.predictionName || prev.verdictCode || "?")} → ${escapeHtml(rec.analysis?.prediction_name || v.code)}</span>`;
         const langs = (rec.samples || []).map((s) => s.language).filter(Boolean);
         const histUsage = fmtUsageSummary(rec.usage);
+        const routing = describeRouting(rec);
+        const tip = verdictTip({ claimedModel: rec.claimedModel, ...v }, rec.analysis);
         const recAccDisplay = rec.accountLabel || rec.credentialLabel || rec.accountPin || "";
         const stageTag =
           rec.adaptiveStage === "fast_pass"
-            ? `<span class="tag ok">${lang === "zh" ? "1轮通过" : "Fast-Pass"}</span>`
+            ? `<span class="tag info">${escapeHtml(t("fastPass"))}</span>`
             : rec.adaptiveStage === "escalated_3"
               ? `<span class="tag warn">${lang === "zh" ? "补测3轮" : "Escalated-3"}</span>`
               : "";
@@ -3519,7 +3743,7 @@
               <div class="row-title">
                 <span class="dot ${vTone}"></span>
                 <strong style="${vTone === "danger" ? "color:var(--red)" : ""}">${escapeHtml(rec.targetAlias || rec.claimedDisplayName || rec.claimedModel)}</strong>
-                <span class="tag ${vTone}">${escapeHtml(t(`verdict_${v.code}`))}</span>
+                <span class="tag ${vTone}" ${tip.attrs}>${escapeHtml(verdictLabel(v))}</span>${tip.html}
                 ${rec.providerName ? `<span class="tag info">${escapeHtml(rec.providerName)}</span>` : ""}
                 ${recAccDisplay ? `<span class="tag">${escapeHtml(recAccDisplay)}</span>` : ""}
                 ${stageTag}
@@ -3529,14 +3753,16 @@
               <span class="muted-note">${escapeHtml(fmtTime(rec.timestamp))}</span>
             </div>
             <div class="row-meta">
-              <span>${lang === "zh" ? "声称" : "Claimed"}: <code>${escapeHtml(rec.claimedDisplayName || rec.claimedModel)}</code></span>
-              <span>Top-1: <code>${escapeHtml(rec.analysis?.prediction_name || rec.analysis?.prediction || "—")}</code> (${escapeHtml(fmtPct(rec.analysis?.probability))})</span>
+              <span>${lang === "zh" ? "声称" : "Claimed"}: <code>${escapeHtml(claimLabel(rec))}</code></span>
+              <span ${tip.attrs}>Top-1: <code>${escapeHtml(predictionLabel(v) || rec.analysis?.prediction_name || rec.analysis?.prediction || "—")}</code> (${escapeHtml(fmtPct(rec.analysis?.probability))})</span>
               ${langs.length ? `<span>${langs.map((l) => t(`lang_${l}`)).join("/")}</span>` : ""}
               <span>${escapeHtml(rec.api)}</span>
               ${rec.serviceTier ? `<span>tier:${escapeHtml(rec.serviceTier)}</span>` : ""}
               ${rec.durationMs ? `<span>${(rec.durationMs / 1000).toFixed(1)}s</span>` : ""}
               ${histUsage ? `<span><code>${escapeHtml(histUsage)}</code></span>` : ""}
             </div>
+            ${routing.details.length ? `<div class="routing-detail">${escapeHtml(routing.details.join(" · "))}</div>` : ""}
+            ${routing.warnings.length ? `<div class="routing-detail warn">${escapeHtml(routing.warnings.join(" "))}</div>` : ""}
             <details class="advanced" style="margin-top:4px">
               <summary><span>JSON</span><svg class="chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg></summary>
               <pre class="code-box">${escapeHtml(JSON.stringify(rec, null, 2))}</pre>
@@ -3547,28 +3773,68 @@
       .join("");
   }
 
-  $("hist-filter-seg").addEventListener("click", (e) => {
-    const btn = e.target.closest("button[data-source]");
-    if (!btn) return;
-    historySourceFilter = btn.dataset.source;
+  function setHistorySource(source) {
+    historySourceFilter = source;
     $("hist-filter-seg").querySelectorAll("button").forEach((b) => {
       b.setAttribute("aria-selected", String(b.dataset.source === historySourceFilter));
     });
+  }
+
+  $("hist-filter-seg").addEventListener("click", (e) => {
+    const btn = e.target.closest("button[data-source]");
+    if (!btn) return;
+    setHistorySource(btn.dataset.source);
     loadHistory();
   });
 
   $("btn-clear-hist").addEventListener("click", async () => {
+    const filters = currentHistoryFilters();
+    $("btn-clear-hist").disabled = true;
     try {
-      await apiFetch("/api/history", { method: "DELETE" });
-      await loadHistory();
+      const { total } = await apiFetch(historyPath(filters, "count"));
+      if ($("panel-history").hidden || historyPath(filters) !== historyPath(currentHistoryFilters())) return;
+      if (!Number.isSafeInteger(total) || total <= 0) {
+        showMsg(t("emptyHistory"));
+        return;
+      }
+      const sourceLabel = t({ all: "filterAll", manual: "filterManual", auto: "filterAuto" }[filters.source]);
+      const scope = [sourceLabel, historyAccountFilter?.label].filter(Boolean).join(" · ");
+      $("history-confirm-text").textContent = lang === "zh"
+        ? `将永久删除「${scope}」范围内的 ${total} 条历史记录，包括未显示的匹配记录。此操作无法撤销。`
+        : `Permanently delete ${total} records matching “${scope}”, including matches beyond the displayed list? This cannot be undone.`;
+      pendingHistoryDelete = historyPath(filters, "delete", total);
+      $("history-confirm-dialog").showModal();
     } catch (err) {
       showMsg(err.message, "danger");
+    } finally {
+      $("btn-clear-hist").disabled = false;
+    }
+  });
+
+  $("history-confirm-dialog").addEventListener("close", () => { pendingHistoryDelete = null; });
+  $("btn-cancel-clear").addEventListener("click", () => $("history-confirm-dialog").close());
+  $("btn-confirm-clear").addEventListener("click", async () => {
+    const path = pendingHistoryDelete;
+    if (!path) return;
+    pendingHistoryDelete = null;
+    $("history-confirm-dialog").close();
+    $("btn-clear-hist").disabled = true;
+    try {
+      const { deleted } = await apiFetch(path, { method: "DELETE" });
+      showMsg(lang === "zh" ? `已删除 ${deleted} 条历史记录。` : `Deleted ${deleted} records.`);
+    } catch (err) {
+      showMsg(err.message, "danger");
+    } finally {
+      await loadHistory();
+      $("btn-clear-hist").disabled = false;
     }
   });
 
   $("btn-export-hist").addEventListener("click", async () => {
     try {
-      const data = await apiFetch("/api/history/export");
+      const path = historyPath(currentHistoryFilters(), "export");
+      const data = await apiFetch(path);
+      if (path !== historyPath(currentHistoryFilters(), "export")) return;
       lastExportText = JSON.stringify(data, null, 2);
       $("export-textarea").value = lastExportText;
       $("export-dialog").showModal();
@@ -3658,7 +3924,7 @@
       renderManualJob(payload);
       if (eventName === "manual_done") {
         loadHistory();
-        if (!bankModels.length) loadBankModels(true);
+        syncActiveBank();
       }
     } else if (eventName === "sample") {
       if (payload.source === "manual" && currentManualJob && currentManualJob.id === payload.jobId) {
@@ -3670,6 +3936,7 @@
       if (payload && payload.status !== "running") {
         loadScheduleAndTargets();
         loadHistory();
+        syncActiveBank();
       }
     }
   }

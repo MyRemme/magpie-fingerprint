@@ -6,7 +6,7 @@
   <meta name="fp-token" content="__FP_TOKEN__">
   <title>模型指纹检测</title>
   <link rel="stylesheet" href="workbench.css">
-  <script src="workbench.js" defer></script>
+  <script src="workbench.js" type="module"></script>
 </head>
 <body>
   <main>
@@ -127,7 +127,17 @@
                 </button>
               </div>
               <div id="e-multi-key-wrap" hidden>
-                <textarea id="e-apikeys-batch" rows="4" placeholder="每行一把密钥，支持 标签=sk-xxx 或直接粘贴 sk-xxx（仅内存本次测试，不落盘）" spellcheck="false"></textarea>
+                <textarea id="e-apikeys-batch" rows="4" aria-label="API Keys" placeholder="sk-...&#10;sk-..." autocomplete="off" spellcheck="false"></textarea>
+                <p class="muted-note" data-t="batchKeyHelp">每行一把密钥。密钥中间有等号时，请在行首加上 Bearer 和一个空格。</p>
+                <label class="switch-inline">
+                  <input type="checkbox" id="e-use-labels">
+                  <span data-t="batchLabels">识别「标签=sk-...」格式（标签会写入历史和通知）</span>
+                </label>
+                <label>
+                  <span data-t="probeKey">用于探测协议的密钥</span>
+                  <select id="e-probe-key"><option value="" data-t="chooseProbeKey">请选择探测用密钥</option></select>
+                </label>
+                <p id="batch-key-error" class="inline-msg warn" role="status" hidden></p>
               </div>
             </div>
             <label class="field">
@@ -229,7 +239,7 @@
           <button id="btn-copy-summary" class="secondary small" type="button" data-t="copySummary">复制摘要</button>
         </div>
 
-        <div id="verdict-card" class="verdict-card"></div>
+        <div id="verdict-card" class="verdict-card" data-tip tabindex="0" aria-describedby="verdict-tip"></div>
         <p id="resp-model-warn" class="inline-msg warn" hidden></p>
 
         <div class="card rank-card">
@@ -328,7 +338,7 @@
             <button type="button" role="tab" data-source="auto" aria-selected="false" data-t="filterAuto">自动</button>
           </div>
           <button id="btn-export-hist" class="secondary small" type="button" data-t="exportJson">导出 JSON</button>
-          <button id="btn-clear-hist" class="secondary small" type="button" data-t="clearHistory">清空</button>
+          <button id="btn-clear-hist" class="secondary small" type="button" data-t="clearHistory">删除筛选结果</button>
         </div>
       </div>
       <div id="history-list" class="list-stack"></div>
@@ -339,7 +349,7 @@
       <div class="plugin-meta-grid">
         <div class="meta-cell">
           <span class="meta-label" data-t="metaVersion">版本</span>
-          <strong id="meta-version">v0.5.0</strong>
+          <strong id="meta-version">v0.5.1</strong>
         </div>
         <div class="meta-cell">
           <span class="meta-label" data-t="metaLicense">许可证</span>
@@ -405,7 +415,7 @@
         <div class="fields">
           <label class="switch-inline">
             <input id="p-toast-enabled" class="slide-switch" type="checkbox" role="switch" checked>
-            <span data-t="toastEnabledLabel">检出疑似降级、跨家族替换或非模型输出时发送系统桌面通知（Windows / macOS / Linux）</span>
+            <span data-t="toastEnabledLabel">指定版本不符、型号不同、疑似跨家族替换或非模型输出时发送桌面通知（Windows / macOS / Linux）</span>
           </label>
           <label class="switch-inline">
             <input id="p-notify-error" class="slide-switch" type="checkbox" role="switch">
@@ -437,7 +447,7 @@
       <p id="prefs-msg" class="inline-msg" hidden></p>
     </div>
     <footer>
-      <span data-t="prefsFootNote">在线失败时会自动无感回退本地缓存，不阻断检测。</span>
+      <span data-t="prefsFootNote">关闭联网检查后仅使用本地数据。如无可用参考库，请配置离线目录或手动联网更新。</span>
       <div class="actions">
         <button id="btn-cancel-prefs" class="secondary" type="button" data-t="cancel">取消</button>
         <button id="btn-save-prefs" type="button" data-t="save">保存设置</button>
@@ -505,6 +515,7 @@
               <span data-t="baseUrl">Base URL</span>
               <input id="t-baseurl" type="url" placeholder="https://api.example.com/v1" spellcheck="false">
             </label>
+            <p id="t-origin-note" class="inline-msg warn" data-t="targetOriginChange" hidden>服务地址已变更，请重新填写新地址的凭据。</p>
             <label>
               <span data-t="claimedModel">声称模型名</span>
               <input id="t-model" type="text" placeholder="deepseek-v4-pro" spellcheck="false">
@@ -608,7 +619,7 @@
               <span data-t="sampleStrategyLabel">采样策略</span>
               <select id="t-sample-strategy">
                 <option value="standard_3" selected>标准 3 轮（标定置信度）</option>
-                <option value="adaptive_1_to_3">省额度自升级（1 轮一致即过，异常补 3 轮）</option>
+                <option value="adaptive_1_to_3" data-t="adaptiveDescription">首轮排名相符时停止（未校准），否则补至 3 轮</option>
                 <option value="fast_1">快速 1 轮（最省额度）</option>
               </select>
             </label>
@@ -628,6 +639,20 @@
         </div>
       </footer>
     </form>
+  </dialog>
+
+  <!-- History deletion -->
+  <dialog id="history-confirm-dialog" aria-labelledby="history-confirm-title" aria-describedby="history-confirm-text">
+    <div class="dialog-head">
+      <h2 id="history-confirm-title" data-t="clearHistoryTitle">确认删除历史记录</h2>
+    </div>
+    <div class="dialog-body"><p id="history-confirm-text"></p></div>
+    <footer>
+      <div class="actions">
+        <button id="btn-cancel-clear" class="secondary small" type="button" data-t="cancel" autofocus>取消</button>
+        <button id="btn-confirm-clear" type="button" data-t="confirmDelete">确认删除</button>
+      </div>
+    </footer>
   </dialog>
 
   <!-- Export JSON Dialog -->

@@ -307,7 +307,7 @@ describe("multilingual detection, resilient bank fallback & anomaly alerts", () 
     resetDetectorCache();
   });
 
-  test("triggers desktop toast callback only for anomaly verdicts", () => {
+  test("triggers desktop toast callback only for anomaly verdicts", async () => {
     const sent = [];
     const mockNotify = (args) => {
       if (args.enabled) sent.push(args);
@@ -318,14 +318,14 @@ describe("multilingual detection, resilient bank fallback & anomaly alerts", () 
     expect(isAnomalyVerdict({ code: "mismatch" })).toBe(true);
     expect(isAnomalyVerdict({ code: "not_model" })).toBe(true);
 
-    const r1 = notifyIfAnomaly(
+    const r1 = await notifyIfAnomaly(
       { claimedModel: "deepseek-v4-pro", verdict: { code: "match" } },
       { toastEnabled: true, notifyImpl: mockNotify },
     );
     expect(r1.anomaly).toBe(false);
     expect(sent.length).toBe(0);
 
-    const r2 = notifyIfAnomaly(
+    const r2 = await notifyIfAnomaly(
       {
         providerName: "Pixel",
         claimedDisplayName: "DeepSeek V4 Pro",
@@ -1640,7 +1640,7 @@ describe("reference bank coverage, serviceTier, async DPAPI, scheduler & webhook
       claimedModel: "deepseek-v4-pro",
       verdict: { code: "mismatch", topModel: "gpt-4o-mini", topModelName: "GPT-4o mini", probability: 0.91 },
     };
-    const r1 = notifyIfAnomaly(anomalyRec, {
+    const r1 = await notifyIfAnomaly(anomalyRec, {
       toastEnabled: true,
       webhookEnabled: true,
       webhookUrl: "https://example.com/hook",
@@ -1665,7 +1665,7 @@ describe("reference bank coverage, serviceTier, async DPAPI, scheduler & webhook
     expect(r1.suppressed).toBe(false);
 
     // Same anomaly 5 minutes later -> suppressed
-    const r2 = notifyIfAnomaly(anomalyRec, {
+    const r2 = await notifyIfAnomaly(anomalyRec, {
       toastEnabled: true,
       webhookEnabled: true,
       webhookUrl: "https://example.com/hook",
@@ -1687,7 +1687,7 @@ describe("reference bank coverage, serviceTier, async DPAPI, scheduler & webhook
     expect(sentHooks.length).toBe(1);
 
     // Channel error alert when notifyOnError is enabled
-    const errRes = notifyIfAnomaly(
+    const errRes = await notifyIfAnomaly(
       { targetId: "tgt-2", claimedModel: "gpt-5", verdict: { code: "error" }, error: "HTTP 502 Bad Gateway" },
       {
         toastEnabled: true,
@@ -1800,7 +1800,7 @@ describe("reference bank coverage, serviceTier, async DPAPI, scheduler & webhook
     const appJs = readFileSync(join(import.meta.dir, "..", "page", "app.js"), "utf8");
     const workbenchJs = readFileSync(join(import.meta.dir, "..", "ui", "workbench.js"), "utf8");
     expect(() => new Function(appJs)).not.toThrow();
-    expect(() => new Function(workbenchJs)).not.toThrow();
+    expect(() => new Bun.Transpiler({ loader: "js" }).transformSync(workbenchJs)).not.toThrow();
     expect(appJs).toContain("onAction");
     expect(appJs).toContain("probePluginImage");
     expect(workbenchJs).toContain("connectMagpieParentBridge");
@@ -2386,7 +2386,7 @@ describe("multi-account & multi-key detection, scheduling, adaptive sampling & i
     scheduler.stop();
   });
 
-  test("history previous comparison and anomaly cooldown dedup are strictly isolated per account/key", () => {
+  test("history previous comparison and anomaly cooldown dedup are strictly isolated per account/key", async () => {
     const dir = makeTempDir();
     const store = createStore({ dataDir: dir });
 
@@ -2451,7 +2451,7 @@ describe("multi-account & multi-key detection, scheduling, adaptive sampling & i
       accountLabel: "Team #2",
     };
 
-    const r1 = notifyIfAnomaly(recA, {
+    const r1 = await notifyIfAnomaly(recA, {
       dedupEnabled: true,
       alertCooldownMinutes: 60,
       alertDedup: dedupStore,
@@ -2468,7 +2468,7 @@ describe("multi-account & multi-key detection, scheduling, adaptive sampling & i
     expect(r1.suppressed).toBe(false);
 
     // Same account A within cooldown -> suppressed
-    const r2 = notifyIfAnomaly(recA, {
+    const r2 = await notifyIfAnomaly(recA, {
       dedupEnabled: true,
       alertCooldownMinutes: 60,
       alertDedup: dedupStore,
@@ -2481,7 +2481,7 @@ describe("multi-account & multi-key detection, scheduling, adaptive sampling & i
     expect(r2.suppressed).toBe(true);
 
     // Different account B within cooldown -> NOT suppressed!
-    const r3 = notifyIfAnomaly(recB, {
+    const r3 = await notifyIfAnomaly(recB, {
       dedupEnabled: true,
       alertCooldownMinutes: 60,
       alertDedup: dedupStore,

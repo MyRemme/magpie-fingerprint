@@ -1,7 +1,8 @@
 node_modules/
-bun.lock
 bun.lockb
 data/
+docs/HANDOVER.local.md
+magpie-fingerprint-*.tgz
 *.log
 *.tmp
 .DS_Store

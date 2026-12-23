@@ -1,0 +1,15 @@
+{
+  "lockfileVersion": 2,
+  "configVersion": 1,
+  "workspaces": {
+    "": {
+      "name": "magpie-fingerprint",
+      "dependencies": {
+        "lmfpd-sdk": "^0.2.2",
+      },
+    },
+  },
+  "packages": {
+    "lmfpd-sdk": ["lmfpd-sdk@0.2.2", "", {}, "sha512-Z7/XLSXyTtPgncyaFZ6EKpCJ5t/QcXOj7ZT5+03txW4W44ezunCC7H6A2uaUiM/e/gDL2381obZLGFHicCe9Dg=="],
+  }
+}
