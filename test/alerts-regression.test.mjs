@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { createJobManager } from "../lib/jobs.mjs";
-import { notifyIfAnomaly, sendWebhookNotification } from "../lib/notify.mjs";
+import { buildLinuxNotificationArgs, notifyIfAnomaly, sendWebhookNotification } from "../lib/notify.mjs";
 
 const alert = {
   source: "auto", targetId: "target", accountPin: "provider/account",
@@ -27,8 +27,24 @@ test("HTTP 200 with a rejected notification never counts as successful delivery"
   }
   expect((await send("mock.invalid", Response.json({ ok: false }))).sent).toBe(false);
   expect((await send("mock.invalid", new Response("Login", { headers: { "content-type": "text/html" } }))).sent).toBe(false);
+  expect((await send("mock.invalid", new Response("ok", { headers: { "content-type": "text/html" } }))).sent).toBe(false);
   expect((await send("mock.invalid", new Response(null, { status: 204 }))).sent).toBe(true);
   expect((await send("hooks.slack.com", new Response("ok"))).sent).toBe(true);
+  expect((await send("hooks.slack.com", new Response("ok", { headers: { "content-type": "text/html" } }))).sent).toBe(true);
+  expect((await send("hooks.slack.com", new Response("OK\n", { headers: { "content-type": "text/html; charset=utf-8" } }))).sent).toBe(true);
+  expect((await send("hooks.slack.com", new Response("<html>Error</html>", { headers: { "content-type": "text/html" } }))).sent).toBe(false);
+});
+
+test("Linux notify-send args guard flag injection with -- and escape Pango markup in body", () => {
+  const args = buildLinuxNotificationArgs({
+    title: "--expire-time=0",
+    body: "A & B -> <script>alert(1)</script>",
+    iconPath: "",
+  });
+  const sepIdx = args.indexOf("--");
+  expect(sepIdx).toBeGreaterThan(0);
+  expect(args[sepIdx + 1]).toBe("--expire-time=0");
+  expect(args[sepIdx + 2]).toBe("A &amp; B -&gt; &lt;script&gt;alert(1)&lt;/script&gt;");
 });
 
 test("a failing webhook does not claim delivery or block a later successful alert", async () => {

@@ -350,3 +350,109 @@ describe("adaptive sampling and route attribution", () => {
     });
   }
 });
+
+describe("all_enabled empty-accounts warning backoff and autoJob preservation", () => {
+  const emptyCatalog = {
+    accountsAvailable: true,
+    accountsStatus: "ok",
+    providers: [{ id: "p", accounts: [] }],
+  };
+
+  test("scheduled ticks with no available accounts apply cooldown and never overwrite an existing completed autoJob", async () => {
+    let now = Date.parse("2026-12-25T00:00:00Z");
+    const otherTarget = { ...target, id: "other", alias: "Other", intervalHours: 12 };
+    const allTarget = { ...all, id: "all-empty", alias: "AllEmpty", intervalHours: 1 };
+    let currentCatalog = emptyCatalog;
+    const targets = [otherTarget];
+    const autoEvents = [];
+    const warnLogs = [];
+    const origWarn = console.warn;
+    console.warn = (...args) => warnLogs.push(args.join(" "));
+
+    try {
+      const f = fixture(targets, {
+        nowFn: () => now,
+        fetchCatalogImpl: async () => currentCatalog,
+      });
+      const origSet = f.jobs.setAutoJobState;
+      f.jobs.setAutoJobState = (nextState, ctrl) => {
+        autoEvents.push(nextState);
+        return origSet(nextState, ctrl);
+      };
+
+      // 1. Complete a real scheduled batch first.
+      await f.scheduler.tick();
+      const completedJob = f.jobs.snapshot().autoJob;
+      expect(completedJob.status).toBe("done");
+      expect(completedJob.completed).toBe(1);
+      const eventsAfterCompleted = autoEvents.length;
+
+      // 2. Add an enabled all_enabled target that expands to 0 accounts.
+      targets.push(allTarget);
+      now += 60_000;
+      await f.scheduler.tick();
+
+      // Completed autoJob must NOT be overwritten with a synthetic empty error batch.
+      expect(f.jobs.snapshot().autoJob.id).toBe(completedJob.id);
+      expect(f.jobs.snapshot().autoJob.status).toBe("done");
+      expect(autoEvents.length).toBe(eventsAfterCompleted);
+      expect(warnLogs.filter((l) => l.includes("AllEmpty"))).toHaveLength(1);
+      expect(f.scheduler.dueTargets(now).map((t) => t.id)).toEqual([]);
+
+      // 3. Repeated 60s ticks inside the target's interval emit no extra warnings or SSE updates.
+      for (let i = 0; i < 5; i++) {
+        now += 60_000;
+        await f.scheduler.tick();
+      }
+      expect(f.jobs.snapshot().autoJob.id).toBe(completedJob.id);
+      expect(autoEvents.length).toBe(eventsAfterCompleted);
+      expect(warnLogs.filter((l) => l.includes("AllEmpty"))).toHaveLength(1);
+
+      // 4. After the configured interval elapses, log one throttled warning without overwriting autoJob.
+      now += 60 * 60_000;
+      await f.scheduler.tick();
+      expect(warnLogs.filter((l) => l.includes("AllEmpty"))).toHaveLength(2);
+      expect(f.jobs.snapshot().autoJob.id).toBe(completedJob.id);
+      expect(autoEvents.length).toBe(eventsAfterCompleted);
+
+      // 5. Manual trigger still provides immediate warning feedback.
+      const manualRes = f.scheduler.runAllNow("all-empty");
+      expect(manualRes.started).toBe(true);
+      for (let i = 0; i < 50 && f.jobs.snapshot().autoJob.id === completedJob.id; i++) {
+        await Bun.sleep(5);
+      }
+      const manualJob = f.jobs.snapshot().autoJob;
+      expect(manualJob.trigger).toBe("manual_target");
+      expect(manualJob.warnings).toEqual([{ alias: "AllEmpty", reason: "no_accounts" }]);
+
+      // 6. Once accounts become available again, scheduled tick recovers immediately.
+      currentCatalog = catalog;
+      now += 60_000;
+      await f.scheduler.tick();
+      expect(f.calls).toEqual(["", "p/a", "p/b"]);
+      expect(f.jobs.snapshot().autoJob.status).toBe("done");
+      expect(f.jobs.snapshot().autoJob.completed).toBe(2);
+    } finally {
+      console.warn = origWarn;
+    }
+  });
+
+  test("dueTargets stays aligned with dueRunItems for per-account runs and lastAttemptAt", async () => {
+    let now = Date.parse("2026-12-25T12:00:00Z");
+    const t = { ...all, id: "multi", intervalHours: 6 };
+    const f = fixture([t], { nowFn: () => now });
+
+    // Record p/a ran 1h ago and p/b ran 8h ago; aggregate lastRunAt is 1h ago.
+    f.state.lastRuns["multi::p/a"] = { lastRunAt: new Date(now - 1 * 3600_000).toISOString() };
+    f.state.lastRuns["multi::p/b"] = { lastRunAt: new Date(now - 8 * 3600_000).toISOString() };
+    f.state.lastRuns["multi"] = { lastRunAt: new Date(now - 1 * 3600_000).toISOString() };
+
+    expect(f.scheduler.dueTargets(now).map((x) => x.id)).toEqual(["multi"]);
+    expect((await f.scheduler.dueRunItems(now)).map((x) => x.accountKey)).toEqual(["p/b"]);
+
+    // When p/b has a recent lastAttemptAt (e.g. routing mismatch), neither considers it due.
+    f.state.lastRuns["multi::p/b"].lastAttemptAt = new Date(now - 30 * 60_000).toISOString();
+    expect(f.scheduler.dueTargets(now)).toEqual([]);
+    expect(await f.scheduler.dueRunItems(now)).toEqual([]);
+  });
+});

@@ -1,7 +1,27 @@
 import { findClaimedInBank } from "./models.mjs";
 import {
-  endpointOrigin, externalCredentials, historyPath, parseBatchExternalKeys, refreshMessage, sampleRoutingSummary,
-  sampleExplanation, samplePresentation, syncCredentialOrigin, candidateExplanation, fmtPct, verdictExplanation,
+  DEFAULT_EFFORT_LEVELS,
+  SUPPORTED_SERVICE_TIERS,
+  candidateExplanation,
+  classify403Response,
+  endpointOrigin,
+  externalCredentials,
+  filterSupportedServiceTiers,
+  fmtPct,
+  formatHistoryDiff,
+  historyPath,
+  parseBatchExternalKeys,
+  planFreshTokenReload,
+  refreshMessage,
+  resolveEffectiveEffort as resolveEffectiveEffortHelper,
+  resolveSpecificTargetAccounts,
+  resolveTargetDialogApi,
+  sampleExplanation,
+  samplePresentation,
+  sampleRoutingSummary,
+  shouldApplyHelloProviderAction,
+  syncCredentialOrigin,
+  verdictExplanation,
 } from "./workbench-helpers.js";
 
 (() => {
@@ -79,9 +99,11 @@ import {
   let externalOrigin = "";
   let probeRevision = 0;
   let targetOrigin = "";
+  let targetHasSavedDpapiKey = false;
   let selectedBatchResultIndex = -1;
   let targetAccountMode = "default"; // 'default' | 'all_enabled' | 'specific'
   let targetSelectedPins = new Set();
+  let targetSavedAccountLabels = {};
   let targetCredMode = "single"; // 'single' | 'multi'
   let targetCredDrafts = [];
   let railFilter = "__all__"; // '__all__' | '__fav__' | providerId
@@ -93,6 +115,8 @@ import {
     const name = String(fromShell?.name || "").trim();
     return id ? { id, name } : null;
   })();
+  let providerActionHandled = Boolean(pendingActionProvider);
+  let helloContextProcessed = false;
   let catalogLoaded = false;
   let favorites = new Set();
   let quickCount = 3;
@@ -101,12 +125,17 @@ import {
   let currentAutoJob = null;
   let currentDefaultIntervalHours = 12;
   let savedScheduleSnapshot = null;
+  let scheduleFormDirty = false;
   let cachedTargets = [];
+  let targetsLoaded = false;
+  let cachedHistoryItems = [];
+  let historyLoaded = false;
   let bankModels = [];
   let bankBuiltAt = null;
   const bankMatches = new Map();
   let dpapiSupported = true;
   let healthState = null;
+  let lastDetectorState = null;
   let lastExportText = "";
   let elapsedTimer = null;
 
@@ -322,8 +351,19 @@ import {
       needExternalKeys: "请至少输入一把有效密钥。",
       intervalCustomOpt: "自定义…",
       intervalFollowDefault: "跟随默认周期",
+      interval6h: "每 6 小时",
+      interval12h: "每 12 小时",
+      interval24h: "每 24 小时",
       hoursUnit: "小时",
       invalidIntervalHours: "轮询周期必须在 0.5 到 720 小时之间。",
+      defaultOmit: "默认不传",
+      followQuickToggle: "跟随快捷开关",
+      nonReasoningModel: "非思考模型",
+      externalQuickThinkDisabled: "外部接口模式默认不注入推理强度；如需指定请在高级选项中设置精确 Effort 覆盖",
+      parallel3: "3（默认并发）",
+      parallel2: "2（中速）",
+      parallel1: "1（串行防 429 限流）",
+      accountUnavailableTag: "目录未返回",
     },
     en: {
       title: "Model Fingerprint",
@@ -536,8 +576,19 @@ import {
       needExternalKeys: "Enter at least one valid API key.",
       intervalCustomOpt: "Custom…",
       intervalFollowDefault: "Follow Default",
+      interval6h: "Every 6h",
+      interval12h: "Every 12h",
+      interval24h: "Every 24h",
       hoursUnit: "h",
       invalidIntervalHours: "Interval must be between 0.5 and 720 hours.",
+      defaultOmit: "Default (omit)",
+      followQuickToggle: "Follow quick toggle",
+      nonReasoningModel: "Non-reasoning model",
+      externalQuickThinkDisabled: "External mode omits reasoning effort by default; set Exact Effort Override in Advanced options if needed",
+      parallel3: "3 (Default parallel)",
+      parallel2: "2 (Balanced)",
+      parallel1: "1 (Serial, avoid 429)",
+      accountUnavailableTag: "Unavailable",
     },
   };
 
@@ -873,6 +924,7 @@ import {
   }
 
   function updateBankStatusPill(detector) {
+    lastDetectorState = detector || null;
     const dot = $("bank-dot");
     const label = $("bank-label");
     if (!detector || !detector.loaded) {
@@ -894,10 +946,20 @@ import {
   }
 
   function reloadForFreshToken() {
-    const u = new URL(location.href);
-    if (u.searchParams.has("reauth") && !tokenAccepted) return false;
-    u.searchParams.set("reauth", String(Date.now()));
-    location.replace(u.href);
+    let storage = null;
+    try {
+      storage = window.sessionStorage;
+    } catch {
+      storage = null;
+    }
+    const plan = planFreshTokenReload({
+      href: location.href,
+      tokenAccepted,
+      storage,
+      now: Date.now(),
+    });
+    if (!plan.reload) return false;
+    location.replace(plan.nextHref);
     return true;
   }
 
@@ -914,8 +976,12 @@ import {
       body: options.body ? JSON.stringify(options.body) : undefined,
     });
     if (res.status === 403) {
-      if (reloadForFreshToken()) throw new Error("Re-authenticating…");
-      throw new Error("Forbidden (403)");
+      const data = await res.json().catch(() => ({}));
+      const verdict = classify403Response(data);
+      if (verdict.shouldReload && reloadForFreshToken()) {
+        throw new Error("Re-authenticating…");
+      }
+      throw new Error(verdict.message);
     }
     tokenAccepted = true;
     const data = await res.json().catch(() => ({}));
@@ -926,7 +992,11 @@ import {
   // --- Magpie-Native Custom Select Popover (replaces every OS <select>) ---
   const customSelectClosers = new Set();
   function closeAllCustomSelects(exceptMenu = null) {
-    for (const closeFn of customSelectClosers) closeFn(exceptMenu);
+    let closedAny = false;
+    for (const closeFn of [...customSelectClosers]) {
+      if (closeFn(exceptMenu)) closedAny = true;
+    }
+    return closedAny;
   }
 
   function enhanceSelect(selectEl) {
@@ -958,9 +1028,10 @@ import {
 
     const labelEl = trigger.querySelector(".cselect-label");
     const protoDesc = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value");
+    let obs = null;
 
     function renderMenu() {
-      const opts = Array.from(selectEl.options);
+      const opts = Array.from(selectEl.options).filter((o) => !o.hidden);
       const curVal = protoDesc.get.call(selectEl);
       const selectedOpt = opts.find((o) => o.value === curVal) || opts[0];
       labelEl.textContent = selectedOpt ? selectedOpt.textContent : "";
@@ -974,21 +1045,52 @@ import {
         .join("");
     }
 
+    function getEnabledOptions() {
+      return Array.from(menu.querySelectorAll("button.cselect-opt:not(:disabled)"));
+    }
+
+    function focusOptionAt(index) {
+      const enabled = getEnabledOptions();
+      if (!enabled.length) return;
+      const wrapped = ((index % enabled.length) + enabled.length) % enabled.length;
+      enabled[wrapped].focus();
+    }
+
+    function selectOption(optBtn) {
+      if (!optBtn || optBtn.disabled) return;
+      const val = optBtn.dataset.val;
+      if (protoDesc.get.call(selectEl) !== val) {
+        protoDesc.set.call(selectEl, val);
+        selectEl.dispatchEvent(new Event("change", { bubbles: true }));
+      }
+      renderMenu();
+      closeMenu();
+      trigger.focus();
+    }
+
     function closeMenu(except = null) {
-      if (except === menu) return;
+      if (!selectEl.isConnected) {
+        obs?.disconnect();
+        customSelectClosers.delete(closeMenu);
+        return false;
+      }
+      if (except === menu) return false;
       if (!menu.hidden) {
         menu.hidden = true;
         trigger.setAttribute("aria-expanded", "false");
+        return true;
       }
+      return false;
     }
     customSelectClosers.add(closeMenu);
 
     function positionMenu() {
       const rect = trigger.getBoundingClientRect();
+      const visibleCount = Array.from(selectEl.options).filter((o) => !o.hidden).length;
       const minW = Math.max(rect.width, 130);
       menu.style.minWidth = `${Math.round(minW)}px`;
       menu.style.left = `${Math.round(Math.max(8, Math.min(rect.left, window.innerWidth - minW - 8)))}px`;
-      const estH = Math.min(240, Math.max(44, selectEl.options.length * 33 + 12));
+      const estH = Math.min(240, Math.max(44, visibleCount * 33 + 12));
       const spaceBelow = window.innerHeight - rect.bottom - 10;
       if (spaceBelow < estH && rect.top > spaceBelow) {
         const topPos = Math.max(8, rect.top - estH - 5);
@@ -1000,13 +1102,18 @@ import {
       }
     }
 
-    function openMenu() {
+    function openMenu({ focusSelected = false } = {}) {
       closePopover();
       closeAllCustomSelects(menu);
       renderMenu();
       positionMenu();
       menu.hidden = false;
       trigger.setAttribute("aria-expanded", "true");
+      if (focusSelected) {
+        const enabled = getEnabledOptions();
+        const selectedIdx = enabled.findIndex((b) => b.getAttribute("aria-selected") === "true");
+        focusOptionAt(selectedIdx >= 0 ? selectedIdx : 0);
+      }
     }
 
     trigger.addEventListener("click", (e) => {
@@ -1016,19 +1123,64 @@ import {
       else closeMenu();
     });
 
+    trigger.addEventListener("keydown", (e) => {
+      if (trigger.disabled) return;
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        e.preventDefault();
+        if (menu.hidden) {
+          openMenu({ focusSelected: true });
+        } else {
+          const enabled = getEnabledOptions();
+          const curIdx = enabled.indexOf(document.activeElement);
+          const nextIdx = e.key === "ArrowDown" ? (curIdx >= 0 ? curIdx + 1 : 0) : (curIdx >= 0 ? curIdx - 1 : enabled.length - 1);
+          focusOptionAt(nextIdx);
+        }
+      } else if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        if (menu.hidden) openMenu({ focusSelected: true });
+        else closeMenu();
+      } else if (e.key === "Escape" && !menu.hidden) {
+        e.preventDefault();
+        e.stopPropagation();
+        closeMenu();
+        trigger.focus();
+      }
+    });
+
     menu.addEventListener("click", (e) => {
       e.preventDefault();
       e.stopPropagation();
       const optBtn = e.target.closest("button.cselect-opt");
-      if (!optBtn || optBtn.disabled) return;
-      const val = optBtn.dataset.val;
-      if (protoDesc.get.call(selectEl) !== val) {
-        protoDesc.set.call(selectEl, val);
-        selectEl.dispatchEvent(new Event("change", { bubbles: true }));
+      selectOption(optBtn);
+    });
+
+    menu.addEventListener("keydown", (e) => {
+      const enabled = getEnabledOptions();
+      const curIdx = enabled.indexOf(document.activeElement);
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        focusOptionAt(curIdx >= 0 ? curIdx + 1 : 0);
+      } else if (e.key === "ArrowUp") {
+        e.preventDefault();
+        focusOptionAt(curIdx >= 0 ? curIdx - 1 : enabled.length - 1);
+      } else if (e.key === "Home") {
+        e.preventDefault();
+        focusOptionAt(0);
+      } else if (e.key === "End") {
+        e.preventDefault();
+        focusOptionAt(enabled.length - 1);
+      } else if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        const optBtn = document.activeElement?.closest?.("button.cselect-opt");
+        if (optBtn) selectOption(optBtn);
+      } else if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        closeMenu();
+        trigger.focus();
+      } else if (e.key === "Tab") {
+        closeMenu();
       }
-      renderMenu();
-      closeMenu();
-      trigger.focus();
     });
 
     selectEl.addEventListener("change", renderMenu);
@@ -1046,7 +1198,7 @@ import {
     });
 
     // Observe dynamic option list / disabled changes
-    const obs = new MutationObserver(() => renderMenu());
+    obs = new MutationObserver(() => renderMenu());
     obs.observe(selectEl, { childList: true, attributes: true, subtree: true, characterData: true });
 
     renderMenu();
@@ -1073,7 +1225,9 @@ import {
   );
 
   document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape") closeAllCustomSelects();
+    if (e.key === "Escape" && closeAllCustomSelects()) {
+      e.preventDefault();
+    }
   });
 
   // Allow clicking outside any modal dialog (on backdrop) to close it, matching Magpie
@@ -1169,6 +1323,7 @@ import {
   });
 
   function setSourceMode(mode) {
+    const modeChanged = sourceMode !== mode;
     sourceMode = mode;
     resetProbe();
     $("source-mode-seg").querySelectorAll("button").forEach((b) => {
@@ -1179,6 +1334,12 @@ import {
     $("m-api-wrap").hidden = mode !== "magpie";
     $("btn-refresh-providers").hidden = mode !== "magpie";
     closePopover();
+    if (mode === "external") {
+      renderAdvancedOverrideSelects(null, { resetValue: modeChanged });
+    } else if (modeChanged) {
+      const found = findModelEntry(selectedModelId);
+      renderAdvancedOverrideSelects(found?.model || null, { resetValue: true });
+    }
     syncQuickThinkingControl();
   }
 
@@ -1216,14 +1377,18 @@ import {
     $("btn-probe").disabled = extKeyMode === "batch" && !$("e-probe-key").value;
   }
 
-  function refreshProbeKeys() {
+  function refreshProbeKeys({ preserveSelection = false } = {}) {
     const select = $("e-probe-key");
     const error = $("batch-key-error");
+    const prevSelected = preserveSelection ? select.value : "";
     error.hidden = true;
     select.replaceChildren(new Option(t("chooseProbeKey"), ""));
     try {
       const keys = parseBatchExternalKeys($("e-apikeys-batch").value, $("e-use-labels").checked);
       keys.forEach((key, i) => select.add(new Option(`${i + 1} · ${key.label}`, String(i))));
+      if (preserveSelection && prevSelected && Number(prevSelected) < keys.length) {
+        select.value = prevSelected;
+      }
     } catch (err) {
       error.textContent = t(err.message);
       error.hidden = false;
@@ -1243,18 +1408,34 @@ import {
     return true;
   }
 
+  function commitExternalOriginIfUnset() {
+    if (!externalOrigin) {
+      externalOrigin = endpointOrigin($("e-baseurl").value);
+    }
+  }
+
   function readExternalCredentials(probe = false) {
     if (!syncExternalOrigin()) throw new Error("originChanged");
     return externalCredentials(extKeyMode, $, probe);
   }
 
-  $("e-baseurl").addEventListener("input", () => {
+  $("e-baseurl").addEventListener("input", resetProbe);
+  $("e-baseurl").addEventListener("change", () => {
     if (syncExternalOrigin()) resetProbe();
   });
-  $("e-apikeys-batch").addEventListener("input", refreshProbeKeys);
+  $("e-baseurl").addEventListener("blur", () => {
+    if (syncExternalOrigin()) resetProbe();
+  });
+  $("e-apikeys-batch").addEventListener("input", () => {
+    commitExternalOriginIfUnset();
+    refreshProbeKeys();
+  });
   $("e-use-labels").addEventListener("change", refreshProbeKeys);
   $("e-probe-key").addEventListener("change", resetProbe);
-  $("e-apikey").addEventListener("input", resetProbe);
+  $("e-apikey").addEventListener("input", () => {
+    commitExternalOriginIfUnset();
+    resetProbe();
+  });
   $("e-model").addEventListener("input", resetProbe);
 
   function formatAccountOptionText(acc) {
@@ -1278,9 +1459,10 @@ import {
             <input type="checkbox" name="${escapeHtml(inputName)}" value="${escapeHtml(acc.pin)}" ${checked ? "checked" : ""}>
             <span class="account-check-label" title="${escapeHtml(acc.label || acc.pin)}">${escapeHtml(acc.label || acc.pin)}</span>
             <span class="account-check-tags">
+              ${acc.unavailable ? `<span class="tag warn">${escapeHtml(t("accountUnavailableTag"))}</span>` : ""}
               ${acc.preferred ? `<span class="tag info">${lang === "zh" ? "首选" : "Primary"}</span>` : ""}
               ${acc.plan ? `<span class="tag">${escapeHtml(acc.plan)}</span>` : acc.kind === "key" ? `<span class="tag">Key</span>` : ""}
-              <span class="tag ${acc.on ? "ok" : ""}">${acc.on ? (lang === "zh" ? "已启用" : "ON") : (lang === "zh" ? "未启用" : "OFF")}</span>
+              ${acc.unavailable ? "" : `<span class="tag ${acc.on ? "ok" : ""}">${acc.on ? (lang === "zh" ? "已启用" : "ON") : (lang === "zh" ? "未启用" : "OFF")}</span>`}
             </span>
           </label>
         `;
@@ -1399,44 +1581,79 @@ import {
   });
 
   $("quick-think-seg").addEventListener("click", (e) => {
+    const seg = $("quick-think-seg");
+    if (sourceMode !== "magpie" || seg.classList.contains("disabled")) return;
     const btn = e.target.closest("button[data-think]");
-    if (!btn) return;
+    if (!btn || btn.disabled) return;
     quickThink = btn.dataset.think;
-    $("quick-think-seg").querySelectorAll("button").forEach((b) => {
+    seg.querySelectorAll("button").forEach((b) => {
       b.setAttribute("aria-selected", String(b.dataset.think === quickThink));
     });
     $("a-effort").value = "";
   });
 
   function resolveEffectiveEffort(modelObj) {
-    const override = $("a-effort").value;
-    if (override) return override;
-    if (quickThink === "default") return undefined;
-    // Low thinking mode
-    if (sourceMode === "magpie" && modelObj) {
-      if (!modelObj.reasoning) return undefined;
-      const levels = modelObj.reasoningLevels || [];
-      if (levels.includes("none")) return "none";
-      if (levels.includes("low")) return "low";
-      return levels[0] || "low";
+    return resolveEffectiveEffortHelper({
+      sourceMode,
+      overrideEffort: $("a-effort")?.value || "",
+      quickThink,
+      model: modelObj,
+    });
+  }
+
+  function renderAdvancedOverrideSelects(model = null, { resetValue = false } = {}) {
+    const isExternal = sourceMode === "external";
+    const effSel = $("a-effort");
+    if (effSel) {
+      const levels = !isExternal && model?.reasoningLevels?.length
+        ? model.reasoningLevels
+        : DEFAULT_EFFORT_LEVELS;
+      const prevOverride = resetValue ? "" : effSel.value;
+      const defaultEffortLabel = isExternal ? t("defaultOmit") : t("followQuickToggle");
+      effSel.innerHTML =
+        `<option value="">${escapeHtml(defaultEffortLabel)}</option>` +
+        levels.map((lv) => `<option value="${escapeHtml(lv)}">${escapeHtml(lv)}</option>`).join("");
+      effSel.value = levels.includes(prevOverride) ? prevOverride : "";
     }
-    return "low";
+
+    const tierSel = $("a-service-tier");
+    if (tierSel) {
+      const tiers = isExternal
+        ? SUPPORTED_SERVICE_TIERS
+        : filterSupportedServiceTiers(model?.serviceTiers);
+      const prevTier = resetValue ? "" : tierSel.value;
+      tierSel.innerHTML =
+        `<option value="" data-t="defaultOmit">${escapeHtml(t("defaultOmit"))}</option>` +
+        tiers.map((lv) => `<option value="${escapeHtml(lv)}">${escapeHtml(lv)}</option>`).join("");
+      tierSel.value = tiers.includes(prevTier) ? prevTier : "";
+    }
   }
 
   function syncQuickThinkingControl() {
     const seg = $("quick-think-seg");
+    const lowBtn = seg.querySelector('button[data-think="low"]');
     if (sourceMode === "magpie") {
       const found = findModelEntry(selectedModelId);
       const isReasoning = Boolean(found?.model?.reasoning);
       seg.classList.toggle("disabled", !isReasoning);
+      seg.querySelectorAll("button").forEach((b) => {
+        b.disabled = !isReasoning;
+      });
       const levels = found?.model?.reasoningLevels || [];
       const lowTarget = levels.includes("none") ? "none" : levels.includes("low") ? "low" : levels[0] || "low";
-      const lowBtn = seg.querySelector('button[data-think="low"]');
+      seg.title = isReasoning ? `effort=${lowTarget}` : t("nonReasoningModel");
       if (lowBtn) {
-        lowBtn.title = isReasoning ? `effort=${lowTarget}` : "非思考模型";
+        lowBtn.title = isReasoning ? `effort=${lowTarget}` : t("nonReasoningModel");
       }
     } else {
-      seg.classList.remove("disabled");
+      seg.classList.add("disabled");
+      seg.querySelectorAll("button").forEach((b) => {
+        b.disabled = true;
+      });
+      seg.title = t("externalQuickThinkDisabled");
+      if (lowBtn) {
+        lowBtn.title = t("externalQuickThinkDisabled");
+      }
     }
   }
 
@@ -1499,6 +1716,7 @@ import {
         : t("noProviders");
       $("trigger-provider").hidden = true;
       meta.innerHTML = "";
+      renderAdvancedOverrideSelects(null);
       renderDetectAccounts(null);
       syncQuickThinkingControl();
       return;
@@ -1511,23 +1729,9 @@ import {
     $("trigger-provider").hidden = false;
 
     $("a-api").value = model.recommendedApi || "chat_completions";
-    const effSel = $("a-effort");
-    const levels = model.reasoningLevels?.length ? model.reasoningLevels : ["none", "low", "medium", "high"];
-    const prevOverride = effSel.value;
-    effSel.innerHTML =
-      `<option value="">${lang === "zh" ? "跟随快捷开关" : "Follow quick toggle"}</option>` +
-      levels.map((lv) => `<option value="${escapeHtml(lv)}">${escapeHtml(lv)}</option>`).join("");
-    if (levels.includes(prevOverride)) effSel.value = prevOverride;
-
-    const tierSel = $("a-service-tier");
-    if (tierSel) {
-      const tiers = model.serviceTiers?.length ? model.serviceTiers : ["flex", "fast", "ultrafast"];
-      const prevTier = tierSel.value;
-      tierSel.innerHTML =
-        `<option value="">${lang === "zh" ? "默认不传" : "Default (omit)"}</option>` +
-        tiers.map((lv) => `<option value="${escapeHtml(lv)}">${escapeHtml(lv)}</option>`).join("");
-      if (tiers.includes(prevTier)) tierSel.value = prevTier;
-    }
+    const levels = model.reasoningLevels?.length ? model.reasoningLevels : DEFAULT_EFFORT_LEVELS;
+    const supportedTiers = model.serviceTiers?.length ? filterSupportedServiceTiers(model.serviceTiers) : [];
+    renderAdvancedOverrideSelects(model);
 
     const eps = model.nativeEndpoints?.length ? model.nativeEndpoints.join(" · ") : "/v1/chat/completions";
     const bankBadge = renderBankCoverageBadgeHtml(model.rawModel, model.displayName);
@@ -1536,7 +1740,7 @@ import {
       <span>ID: <code>${escapeHtml(model.id)}</code></span>
       <span>${lang === "zh" ? "原生端点" : "Native"}: <code>${escapeHtml(eps)}</code></span>
       ${model.reasoning ? `<span>${lang === "zh" ? "推理档位" : "Reasoning"}: <code>${escapeHtml(levels.join("/"))}</code></span>` : ""}
-      ${model.serviceTiers?.length ? `<span>Tier: <code>${escapeHtml(model.serviceTiers.join("/"))}</code></span>` : ""}
+      ${supportedTiers.length ? `<span>Tier: <code>${escapeHtml(supportedTiers.join("/"))}</code></span>` : ""}
     `;
     renderDetectAccounts(provider);
     syncQuickThinkingControl();
@@ -1736,6 +1940,7 @@ import {
     if (!pendingActionProvider || !catalogLoaded) return false;
     const target = pendingActionProvider;
     pendingActionProvider = null;
+    providerActionHandled = true;
 
     switchTab("detect");
     setSourceMode("magpie");
@@ -1768,6 +1973,7 @@ import {
   async function handleIncomingProviderAction(provider) {
     const id = String(provider?.id || "").trim();
     if (!id) return;
+    providerActionHandled = true;
     pendingActionProvider = {
       id,
       name: String(provider?.name || "").trim(),
@@ -1799,8 +2005,18 @@ import {
       }
       if (msg.id === helloId && !msg.error && msg.result && typeof msg.result === "object") {
         applyHostThemeEnvelope(msg.result);
-        if (!pendingActionProvider && msg.result.context?.provider?.id) {
+        if (
+          !helloContextProcessed &&
+          shouldApplyHelloProviderAction({
+            pendingActionProvider,
+            actionHandled: providerActionHandled,
+            helloProvider: msg.result.context?.provider,
+          })
+        ) {
+          helloContextProcessed = true;
           handleIncomingProviderAction(msg.result.context.provider);
+        } else {
+          helloContextProcessed = true;
         }
       }
     });
@@ -1813,6 +2029,7 @@ import {
 
   function applyHostThemeEnvelope(env) {
     if (!env || typeof env !== "object") return;
+    const prevLang = lang;
     if (typeof env.dark === "boolean") {
       theme = env.dark ? "dark" : "light";
     }
@@ -1828,6 +2045,23 @@ import {
     }
     applyThemeAndLang();
     renderTrigger();
+    if (lang !== prevLang) {
+      updateBankStatusPill(lastDetectorState || healthState?.detector);
+      renderExternalBankBadge();
+      if (!$("model-popover").hidden) renderPopover();
+      if (extKeyMode === "batch") refreshProbeKeys({ preserveSelection: true });
+      if (currentManualJob) renderManualJob(currentManualJob);
+      refreshFollowDefaultOptionLabel();
+      renderScheduleEffectiveHint();
+      if (currentAutoJob) renderAutoJob(currentAutoJob);
+      if (targetsLoaded) renderTargets();
+      if (historyLoaded) renderHistory(cachedHistoryItems);
+      if ($("prefs-dialog")?.open) renderPrefsBankInfo(lastDetectorState || healthState?.detector);
+      if ($("target-dialog")?.open) {
+        renderTargetAccountControls(true);
+        if (targetCredMode === "multi") renderTargetCredPool();
+      }
+    }
   }
 
   async function loadMagpieCatalog() {
@@ -2860,21 +3094,43 @@ import {
   }
 
   $("sch-interval")?.addEventListener("change", (e) => {
+    const isUserEdit = Boolean(e.isTrusted || e.bubbles);
     syncIntervalCustomVisibility("sch-interval", "sch-interval-custom-wrap", {
-      focusInputId: e.isTrusted || e.bubbles ? "sch-interval-custom" : "",
+      focusInputId: isUserEdit ? "sch-interval-custom" : "",
     });
+    if (isUserEdit) scheduleFormDirty = true;
     renderScheduleEffectiveHint();
   });
-  $("sch-interval-custom")?.addEventListener("input", renderScheduleEffectiveHint);
+  $("sch-interval-custom")?.addEventListener("input", () => {
+    scheduleFormDirty = true;
+    renderScheduleEffectiveHint();
+  });
+  $("sch-interval-custom")?.addEventListener("change", () => {
+    scheduleFormDirty = true;
+    renderScheduleEffectiveHint();
+  });
   $("sch-interval-custom")?.addEventListener("keydown", (e) => {
     if (e.key === "Enter") {
       e.preventDefault();
       $("btn-save-schedule")?.click();
     }
   });
-  $("sch-enabled")?.addEventListener("change", renderScheduleEffectiveHint);
-  $("sch-min-prob")?.addEventListener("input", renderScheduleEffectiveHint);
-  $("sch-auto-retry")?.addEventListener("change", renderScheduleEffectiveHint);
+  $("sch-enabled")?.addEventListener("change", () => {
+    scheduleFormDirty = true;
+    renderScheduleEffectiveHint();
+  });
+  $("sch-min-prob")?.addEventListener("input", () => {
+    scheduleFormDirty = true;
+    renderScheduleEffectiveHint();
+  });
+  $("sch-min-prob")?.addEventListener("change", () => {
+    scheduleFormDirty = true;
+    renderScheduleEffectiveHint();
+  });
+  $("sch-auto-retry")?.addEventListener("change", () => {
+    scheduleFormDirty = true;
+    renderScheduleEffectiveHint();
+  });
 
   $("t-interval")?.addEventListener("change", (e) => {
     syncIntervalCustomVisibility("t-interval", "t-interval-custom-wrap", {
@@ -2888,10 +3144,9 @@ import {
     }
   });
 
-  async function loadScheduleAndTargets() {
+  async function loadScheduleAndTargets({ preserveDirty = false } = {}) {
     try {
       const [sch, tgt] = await Promise.all([apiFetch("/api/schedule"), apiFetch("/api/targets")]);
-      $("sch-enabled").checked = Boolean(sch.schedulerEnabled);
       currentDefaultIntervalHours = Number(sch.defaultIntervalHours || 12);
       savedScheduleSnapshot = {
         schedulerEnabled: Boolean(sch.schedulerEnabled),
@@ -2900,13 +3155,18 @@ import {
         autoRetryFailedSample: sch.autoRetryFailedSample !== false,
       };
       refreshFollowDefaultOptionLabel();
-      applyIntervalToControl("sch-interval", "sch-interval-custom", "sch-interval-custom-wrap", currentDefaultIntervalHours);
-      $("sch-min-prob").value = String(sch.minProbability ?? 0.5);
-      if ($("sch-auto-retry")) $("sch-auto-retry").checked = sch.autoRetryFailedSample !== false;
+      if (!preserveDirty || !scheduleFormDirty) {
+        $("sch-enabled").checked = Boolean(sch.schedulerEnabled);
+        applyIntervalToControl("sch-interval", "sch-interval-custom", "sch-interval-custom-wrap", currentDefaultIntervalHours);
+        $("sch-min-prob").value = String(sch.minProbability ?? 0.5);
+        if ($("sch-auto-retry")) $("sch-auto-retry").checked = sch.autoRetryFailedSample !== false;
+        scheduleFormDirty = false;
+      }
       renderScheduleEffectiveHint();
       currentAutoJob = sch.autoJob;
       renderAutoJob(currentAutoJob);
       cachedTargets = tgt.targets || [];
+      targetsLoaded = true;
       renderTargets();
     } catch (err) {
       showMsg(err.message, "danger");
@@ -3186,7 +3446,7 @@ import {
     } else if (action === "del") {
       try {
         await apiFetch(`/api/targets/${encodeURIComponent(id)}`, { method: "DELETE" });
-        await loadScheduleAndTargets();
+        await loadScheduleAndTargets({ preserveDirty: true });
       } catch (err) {
         showMsg(err.message, "danger");
       }
@@ -3212,6 +3472,7 @@ import {
         minProbability: Number(saved.minProbability ?? 0.5),
         autoRetryFailedSample: saved.autoRetryFailedSample !== false,
       };
+      scheduleFormDirty = false;
       refreshFollowDefaultOptionLabel();
       renderScheduleEffectiveHint();
       renderTargets();
@@ -3238,6 +3499,47 @@ import {
   });
 
   // --- Target Dialog ---
+  function syncTargetApiOptionsForMode(mode) {
+    const apiSel = $("t-api");
+    if (!apiSel) return;
+    const isMagpie = mode === "magpie";
+    const geminiOpt = apiSel.querySelector('option[value="gemini"]');
+    if (geminiOpt) {
+      geminiOpt.disabled = isMagpie;
+      geminiOpt.hidden = isMagpie;
+    }
+    if (isMagpie && apiSel.value === "gemini") {
+      const prov = (catalog.providers || []).find((p) => p.id === $("t-provider")?.value);
+      const chosen = prov?.models?.find((m) => m.id === $("t-magpie-model")?.value);
+      apiSel.value = resolveTargetDialogApi({
+        mode: "magpie",
+        recommendedApi: chosen?.recommendedApi || "",
+      });
+    }
+  }
+
+  function syncTargetServiceTierOptions({ value = null, preserveExisting = false } = {}) {
+    const tierSel = $("t-service-tier");
+    if (!tierSel) return;
+    const isExternal = targetDialogMode === "external";
+    let tiers;
+    if (isExternal) {
+      tiers = [...SUPPORTED_SERVICE_TIERS];
+    } else {
+      const prov = (catalog.providers || []).find((p) => p.id === $("t-provider")?.value);
+      const chosen = prov?.models?.find((m) => m.id === $("t-magpie-model")?.value);
+      tiers = filterSupportedServiceTiers(chosen?.serviceTiers);
+    }
+    const desired = value !== null ? String(value || "").trim().toLowerCase() : tierSel.value;
+    if (preserveExisting && desired && SUPPORTED_SERVICE_TIERS.includes(desired) && !tiers.includes(desired)) {
+      tiers = [...tiers, desired];
+    }
+    tierSel.innerHTML =
+      `<option value="" data-t="defaultOmit">${escapeHtml(t("defaultOmit"))}</option>` +
+      tiers.map((lv) => `<option value="${escapeHtml(lv)}">${escapeHtml(lv)}</option>`).join("");
+    tierSel.value = tiers.includes(desired) ? desired : "";
+  }
+
   function setTargetDialogMode(mode) {
     targetDialogMode = mode;
     $("t-mode-seg").querySelectorAll("button").forEach((b) => {
@@ -3245,6 +3547,8 @@ import {
     });
     $("t-magpie-fields").hidden = mode !== "magpie";
     $("t-external-fields").hidden = mode !== "external";
+    syncTargetApiOptionsForMode(mode);
+    syncTargetServiceTierOptions();
   }
 
   $("t-mode-seg").addEventListener("click", (e) => {
@@ -3274,7 +3578,22 @@ import {
     wrap.hidden = Boolean(prov?.isGroup);
     const enabledCount = accounts.filter((a) => a.on).length;
     if (!preservePins) {
+      targetSavedAccountLabels = {};
       targetSelectedPins = new Set((enabledCount > 0 ? accounts.filter((a) => a.on) : accounts).map((a) => a.pin));
+    }
+    const knownPins = new Set(accounts.map((a) => a.pin));
+    const displayAccounts = [...accounts];
+    if (preservePins) {
+      for (const pin of targetSelectedPins) {
+        if (!knownPins.has(pin)) {
+          displayAccounts.push({
+            pin,
+            label: targetSavedAccountLabels[pin] || pin,
+            on: true,
+            unavailable: true,
+          });
+        }
+      }
     }
     const summaryEl = $("t-acc-all-summary");
     if (summaryEl) {
@@ -3291,12 +3610,12 @@ import {
     }
     const listEl = $("t-acc-checklist");
     if (listEl) {
-      listEl.innerHTML = renderAccountChecklistHtml(accounts, targetSelectedPins, "t-acc-pin");
+      listEl.innerHTML = renderAccountChecklistHtml(displayAccounts, targetSelectedPins, "t-acc-pin");
     }
     const noteEl = $("t-acc-selected-note");
     if (noteEl) {
-      const n = accounts.filter((a) => targetSelectedPins.has(a.pin)).length;
-      noteEl.textContent = lang === "zh" ? `已选 ${n}/${accounts.length}` : `${n}/${accounts.length} selected`;
+      const n = displayAccounts.filter((a) => targetSelectedPins.has(a.pin)).length;
+      noteEl.textContent = lang === "zh" ? `已选 ${n}/${displayAccounts.length}` : `${n}/${displayAccounts.length} selected`;
     }
     setTargetAccountMode(targetAccountMode);
   }
@@ -3311,12 +3630,16 @@ import {
   });
   $("btn-t-acc-enabled")?.addEventListener("click", () => {
     const prov = (catalog.providers || []).find((p) => p.id === $("t-provider").value);
-    targetSelectedPins = new Set((prov?.accounts || []).filter((a) => a.on).map((a) => a.pin));
+    const accounts = prov?.accounts || [];
+    if (!accounts.length) return;
+    targetSelectedPins = new Set(accounts.filter((a) => a.on).map((a) => a.pin));
     renderTargetAccountControls(true);
   });
   $("btn-t-acc-all")?.addEventListener("click", () => {
     const prov = (catalog.providers || []).find((p) => p.id === $("t-provider").value);
-    targetSelectedPins = new Set((prov?.accounts || []).map((a) => a.pin));
+    const accounts = prov?.accounts || [];
+    if (!accounts.length) return;
+    targetSelectedPins = new Set([...targetSelectedPins, ...accounts.map((a) => a.pin)]);
     renderTargetAccountControls(true);
   });
   $("btn-t-acc-none")?.addEventListener("click", () => {
@@ -3377,6 +3700,7 @@ import {
       `,
       )
       .join("");
+    box.querySelectorAll("select").forEach(enhanceSelect);
   }
 
   $("t-creds-list")?.addEventListener("input", (e) => {
@@ -3386,8 +3710,13 @@ import {
     const c = targetCredDrafts[idx];
     if (!c) return;
     if (e.target.classList.contains("cred-label")) c.label = e.target.value;
-    else if (e.target.classList.contains("cred-envvar")) c.envVar = e.target.value;
-    else if (e.target.classList.contains("cred-apikey")) c.apiKey = e.target.value;
+    else if (e.target.classList.contains("cred-envvar")) {
+      commitTargetOriginIfUnset();
+      c.envVar = e.target.value;
+    } else if (e.target.classList.contains("cred-apikey")) {
+      commitTargetOriginIfUnset();
+      c.apiKey = e.target.value;
+    }
   });
 
   $("t-creds-list")?.addEventListener("change", (e) => {
@@ -3452,8 +3781,12 @@ import {
       modSel.value = preferModelId;
     }
     const chosen = list.find((m) => m.id === modSel.value);
-    if (chosen && targetDialogMode === "magpie") {
-      $("t-api").value = chosen.recommendedApi || "chat_completions";
+    if (targetDialogMode === "magpie") {
+      $("t-api").value = resolveTargetDialogApi({
+        mode: "magpie",
+        recommendedApi: chosen?.recommendedApi || "",
+      });
+      syncTargetServiceTierOptions();
     }
   }
 
@@ -3464,7 +3797,13 @@ import {
   $("t-magpie-model").addEventListener("change", () => {
     const prov = (catalog.providers || []).find((p) => p.id === $("t-provider").value);
     const chosen = prov?.models.find((m) => m.id === $("t-magpie-model").value);
-    if (chosen) $("t-api").value = chosen.recommendedApi || "chat_completions";
+    if (chosen && targetDialogMode === "magpie") {
+      $("t-api").value = resolveTargetDialogApi({
+        mode: "magpie",
+        recommendedApi: chosen.recommendedApi || "",
+      });
+      syncTargetServiceTierOptions();
+    }
   });
 
   function syncTargetAuthFields() {
@@ -3474,12 +3813,21 @@ import {
   }
   $("t-auth-type").addEventListener("change", syncTargetAuthFields);
 
+  function commitTargetOriginIfUnset() {
+    if (!targetOrigin) {
+      targetOrigin = endpointOrigin($("t-baseurl").value);
+    }
+  }
+
   function syncTargetOrigin() {
     const next = endpointOrigin($("t-baseurl").value);
     if (targetOrigin && targetOrigin !== next) {
-      $("t-origin-note").hidden = false;
+      const hadCreds =
+        Boolean($("t-api-key").value || $("t-env-var").value || targetHasSavedDpapiKey) ||
+        targetCredDrafts.some((c) => Boolean(c.apiKey || c.envVar || c.configured));
       $("t-api-key").value = "";
       $("t-env-var").value = "";
+      targetHasSavedDpapiKey = false;
       for (const cred of targetCredDrafts) {
         cred.apiKey = "";
         cred.envVar = "";
@@ -3487,10 +3835,19 @@ import {
       }
       renderTargetCredPool();
       $("t-api-key").placeholder = "sk-...";
+      targetOrigin = next;
+      if (hadCreds) {
+        $("t-origin-note").hidden = false;
+      }
+      return { origin: next, cleared: hadCreds };
     }
     targetOrigin = next;
+    return { origin: next, cleared: false };
   }
-  $("t-baseurl").addEventListener("input", syncTargetOrigin);
+  $("t-baseurl").addEventListener("change", syncTargetOrigin);
+  $("t-baseurl").addEventListener("blur", syncTargetOrigin);
+  $("t-api-key")?.addEventListener("input", commitTargetOriginIfUnset);
+  $("t-env-var")?.addEventListener("input", commitTargetOriginIfUnset);
 
   function openTargetDialog(item = null, forceMode = null) {
     closePopover();
@@ -3504,6 +3861,8 @@ import {
     setTargetDialogMode(mode);
     populateTargetProviderSelect(item?.providerId || "", item?.magpieModelId || "");
     targetAccountMode = item?.accountMode || "default";
+    targetSavedAccountLabels =
+      item?.accountLabels && typeof item.accountLabels === "object" ? { ...item.accountLabels } : {};
     if ($("t-acc-include-disabled")) {
       $("t-acc-include-disabled").checked = Boolean(item?.includeDisabledAccounts);
     }
@@ -3518,11 +3877,19 @@ import {
     $("t-alias").value = item?.alias || "";
     $("t-baseurl").value = mode === "external" ? item?.baseUrl || "" : "";
     targetOrigin = endpointOrigin($("t-baseurl").value);
+    targetHasSavedDpapiKey = Boolean(item?.auth?.type === "dpapi" && item.auth.configured);
     $("t-origin-note").hidden = true;
     $("t-model").value = item?.model || "";
-    $("t-api").value = item?.api || "chat_completions";
+    $("t-api").value = resolveTargetDialogApi({
+      item,
+      mode,
+      currentApi: $("t-api").value,
+    });
     $("t-effort").value = item?.effort || "";
-    if ($("t-service-tier")) $("t-service-tier").value = item?.serviceTier || "";
+    syncTargetServiceTierOptions({
+      value: item?.serviceTier || "",
+      preserveExisting: Boolean(item?.id),
+    });
     if ($("t-parallel")) $("t-parallel").value = String(item?.parallel || 3);
     if ($("t-timeout")) $("t-timeout").value = String(item?.timeout || 120);
     refreshFollowDefaultOptionLabel();
@@ -3563,6 +3930,8 @@ import {
   $("btn-cancel-target").addEventListener("click", () => $("target-dialog").close());
   $("target-dialog").addEventListener("close", () => {
     $("t-api-key").value = "";
+    targetHasSavedDpapiKey = false;
+    targetSavedAccountLabels = {};
     targetCredDrafts = [];
     $("t-creds-list").replaceChildren();
   });
@@ -3588,14 +3957,21 @@ import {
         return;
       }
       const accounts = Array.isArray(prov.accounts) ? prov.accounts : [];
-      const accountLabels = {};
-      for (const a of accounts) {
-        if (a.pin && a.label) accountLabels[a.pin] = a.label;
-      }
-      const selectedPins =
+      const resolvedSpecific =
         targetAccountMode === "specific"
-          ? accounts.filter((a) => targetSelectedPins.has(a.pin)).map((a) => a.pin)
-          : [];
+          ? resolveSpecificTargetAccounts({
+              catalogAccounts: accounts,
+              selectedPins: targetSelectedPins,
+              savedLabels: targetSavedAccountLabels,
+            })
+          : {
+              accountPins: [],
+              accountLabels: Object.fromEntries(
+                accounts.filter((a) => a.pin && a.label).map((a) => [a.pin, a.label]),
+              ),
+            };
+      const selectedPins = resolvedSpecific.accountPins;
+      const accountLabels = resolvedSpecific.accountLabels;
       if (targetAccountMode === "specific" && selectedPins.length === 0) {
         $("target-error").textContent = t("needSelectAccounts");
         $("target-error").hidden = false;
@@ -3614,7 +3990,7 @@ import {
         accountLabels,
         sampleStrategy: $("t-sample-strategy")?.value || "standard_3",
         alias: $("t-alias").value.trim() || `${prov.name} · ${mod.displayName}`,
-        api: $("t-api").value,
+        api: resolveTargetDialogApi({ mode: "magpie", currentApi: $("t-api").value }),
         effort: $("t-effort").value,
         serviceTier: $("t-service-tier")?.value || "",
         parallel: Number($("t-parallel")?.value || 3),
@@ -3623,7 +3999,11 @@ import {
         enabled: $("t-enabled").checked,
       };
     } else {
-      syncTargetOrigin();
+      if (syncTargetOrigin().cleared) {
+        $("target-error").textContent = t("targetOriginChange");
+        $("target-error").hidden = false;
+        return;
+      }
       const authType = $("t-auth-type").value;
       payload = {
         sourceMode: "external",
@@ -3664,7 +4044,7 @@ import {
         await apiFetch("/api/targets", { method: "POST", body: payload });
       }
       $("target-dialog").close();
-      await loadScheduleAndTargets();
+      await loadScheduleAndTargets({ preserveDirty: true });
     } catch (err) {
       $("target-error").textContent = err.message;
       $("target-error").hidden = false;
@@ -3711,21 +4091,23 @@ import {
   }
 
   function renderHistory(items) {
+    cachedHistoryItems = Array.isArray(items) ? items : [];
+    historyLoaded = true;
     const list = $("history-list");
-    if (!items.length) {
+    if (!cachedHistoryItems.length) {
       list.innerHTML = `<div class="card"><p class="muted-note">${escapeHtml(t("emptyHistory"))}</p></div>`;
       return;
     }
-    list.innerHTML = items
+    list.innerHTML = cachedHistoryItems
       .map((rec) => {
         const v = rec.verdict || { code: "error", severity: "error" };
         const vTone = verdictTone(v.code, v.severity);
-        const prev = rec.previous;
-        const diffTag = !prev
+        const diff = formatHistoryDiff(rec, lang, (code) => (code ? verdictLabel({ code }) : "?"));
+        const diffTag = !diff
           ? ""
-          : prev.verdictCode === v.code && prev.prediction === rec.analysis?.prediction
-            ? `<span class="tag ok">${lang === "zh" ? "与上次一致" : "Unchanged"}</span>`
-            : `<span class="tag warn">${lang === "zh" ? "较上次变化" : "Changed"}: ${escapeHtml(prev.predictionName || prev.verdictCode || "?")} → ${escapeHtml(rec.analysis?.prediction_name || v.code)}</span>`;
+          : !diff.changed
+            ? `<span class="tag ok">${escapeHtml(diff.text)}</span>`
+            : `<span class="tag warn">${escapeHtml(diff.text)}</span>`;
         const langs = (rec.samples || []).map((s) => s.language).filter(Boolean);
         const histUsage = fmtUsageSummary(rec.usage);
         const routing = describeRouting(rec);
@@ -3871,7 +4253,16 @@ import {
         const res = await fetch(new URL("api/events", location.href).href, {
           headers: { "x-fp-token": token },
         });
-        if (res.status === 403 && reloadForFreshToken()) return;
+        if (res.status === 403) {
+          const data = await res.json().catch(() => ({}));
+          const verdict = classify403Response(data);
+          if (verdict.shouldReload && reloadForFreshToken()) return;
+          if (!verdict.shouldReload) {
+            showMsg(verdict.message, "danger");
+            return;
+          }
+          throw new Error(verdict.message);
+        }
         if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);
         tokenAccepted = true;
         const reader = res.body.getReader();
@@ -3934,7 +4325,7 @@ import {
     } else if (eventName === "auto_update") {
       renderAutoJob(payload);
       if (payload && payload.status !== "running") {
-        loadScheduleAndTargets();
+        loadScheduleAndTargets({ preserveDirty: true });
         loadHistory();
         syncActiveBank();
       }

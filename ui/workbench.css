@@ -1271,9 +1271,12 @@ dialog footer .actions { display: flex; gap: 8px; margin-left: auto; }
   cursor: pointer;
 }
 
-.cselect-opt:hover:not(:disabled) {
+.cselect-opt:hover:not(:disabled),
+.cselect-opt:focus-visible:not(:disabled) {
   background: var(--bg);
   filter: none;
+  outline: 2px solid color-mix(in srgb, var(--accent) 45%, transparent);
+  outline-offset: -2px;
 }
 
 .cselect-opt[aria-selected="true"] {

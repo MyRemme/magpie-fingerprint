@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { generateChallenges, requestSample } from "lmfpd-sdk";
-import { attachMetricsToSamples, withCleanStreamDrain } from "../lib/stream-drain.mjs";
+import { applyOutputTokenCap, attachMetricsToSamples, withCleanStreamDrain } from "../lib/stream-drain.mjs";
 
 const originalFetch = globalThis.fetch;
 afterEach(() => { globalThis.fetch = originalFetch; });
@@ -110,3 +110,142 @@ test("error responses preserve status and small details, bound large errors, and
   expect(data.byteLength).toBe(16 * 1024);
   expect(cancelled).toBe(true);
 }, 1500);
+
+test("applyOutputTokenCap skips chat_completions carrying reasoning_effort/thinking while capping plain chat, responses, and gemini", () => {
+  const gpt5None = JSON.parse(
+    applyOutputTokenCap(
+      JSON.stringify({ model: "gpt-5.2", messages: [{ role: "user", content: "hi" }], reasoning_effort: "none" }),
+      2048,
+    ),
+  );
+  expect(gpt5None.max_tokens).toBeUndefined();
+  expect(gpt5None.reasoning_effort).toBe("none");
+
+  const gpt5High = JSON.parse(
+    applyOutputTokenCap(
+      JSON.stringify({ model: "gpt-5.2", messages: [{ role: "user", content: "hi" }], reasoning_effort: "high" }),
+      2048,
+    ),
+  );
+  expect(gpt5High.max_tokens).toBeUndefined();
+
+  const plainChat = JSON.parse(
+    applyOutputTokenCap(
+      JSON.stringify({ model: "deepseek-chat", messages: [{ role: "user", content: "hi" }] }),
+      2048,
+    ),
+  );
+  expect(plainChat.max_tokens).toBe(2048);
+
+  const keepCompletionCap = JSON.parse(
+    applyOutputTokenCap(
+      JSON.stringify({ model: "gpt-5.2", messages: [{ role: "user", content: "hi" }], max_completion_tokens: 1024 }),
+      2048,
+    ),
+  );
+  expect(keepCompletionCap.max_tokens).toBeUndefined();
+  expect(keepCompletionCap.max_completion_tokens).toBe(1024);
+
+  const responsesReq = JSON.parse(
+    applyOutputTokenCap(JSON.stringify({ model: "gpt-5.2", input: [{ role: "user", content: "hi" }] }), 2048),
+  );
+  expect(responsesReq.max_output_tokens).toBe(2048);
+
+  const geminiReq = JSON.parse(
+    applyOutputTokenCap(
+      JSON.stringify({ contents: [{ role: "user", parts: [{ text: "hi" }] }], generationConfig: { thinkingConfig: { thinkingBudget: 0 } } }),
+      2048,
+    ),
+  );
+  expect(geminiReq.generationConfig.maxOutputTokens).toBe(2048);
+  expect(geminiReq.generationConfig.thinkingConfig.thinkingBudget).toBe(0);
+});
+
+test("non-SSE does not mark gotFirstByte before first body chunk and records accurate firstByteMs", async () => {
+  // 1. Stalled 200 JSON body with no chunks yet: SDK abort must propagate immediately without waiting drainGraceMs
+  let upstreamSignal;
+  let streamCancelled = false;
+  globalThis.fetch = async (_, { signal }) => {
+    upstreamSignal = signal;
+    return new Response(
+      new ReadableStream({
+        start() {},
+        cancel() { streamCancelled = true; },
+      }),
+      { status: 200, headers: { "content-type": "application/json" } },
+    );
+  };
+  const sdkCtrl = new AbortController();
+  const t0 = performance.now();
+  const stalled = withCleanStreamDrain({ drainGraceMs: 5_000 }, async () =>
+    fetch(url, { ...post, signal: sdkCtrl.signal }),
+  );
+  await Bun.sleep(20);
+  sdkCtrl.abort(new Error("sdk_first_byte_timeout"));
+  await expect(stalled).rejects.toThrow("sdk_first_byte_timeout");
+  expect(performance.now() - t0).toBeLessThan(1_000);
+  expect(upstreamSignal.aborted).toBe(true);
+  expect(streamCancelled).toBe(true);
+
+  // 2. Multi-chunk non-SSE body records firstByteMs on chunk 1 rather than EOF
+  const enc = new TextEncoder();
+  const payload = JSON.stringify({
+    id: "resp-non-sse-1",
+    model: "demo-model",
+    choices: [{ message: { content: "1, 2, 3" }, finish_reason: "stop" }],
+    usage: { prompt_tokens: 10, completion_tokens: 20, total_tokens: 30 },
+  });
+  const half = Math.floor(payload.length / 2);
+  globalThis.fetch = async () => new Response(
+    new ReadableStream({
+      async start(controller) {
+        await Bun.sleep(20);
+        controller.enqueue(enc.encode(payload.slice(0, half)));
+        await Bun.sleep(100);
+        controller.enqueue(enc.encode(payload.slice(half)));
+        controller.close();
+      },
+    }),
+    { status: 200, headers: { "content-type": "application/json" } },
+  );
+  const { bodyText, records } = await withCleanStreamDrain({}, async (ctx) => {
+    const res = await fetch(url, post);
+    const text = await res.text();
+    await ctx.waitForDrains();
+    return { bodyText: text, records: ctx.records };
+  });
+  expect(bodyText).toBe(payload);
+  expect(records[0].responseId).toBe("resp-non-sse-1");
+  expect(records[0].usage).toEqual({ inputTokens: 10, outputTokens: 20, reasoningTokens: null, totalTokens: 30 });
+  expect(records[0].firstByteMs).toBeGreaterThanOrEqual(10);
+  expect(records[0].durationMs - records[0].firstByteMs).toBeGreaterThanOrEqual(70);
+}, 2000);
+
+test("non-SSE and SSE responses strip content-encoding and content-length while preserving other headers", async () => {
+  for (const isSse of [false, true]) {
+    globalThis.fetch = async () => new Response(
+      isSse
+        ? 'data: {"id":"sse-1","choices":[{"delta":{"content":"1"}}]}\n\ndata: [DONE]\n\n'
+        : JSON.stringify({ id: "json-1", choices: [{ message: { content: "1" } }] }),
+      {
+        status: 200,
+        headers: {
+          "content-type": isSse ? "text/event-stream" : "application/json",
+          "content-encoding": "gzip",
+          "content-length": "9999",
+          "x-custom-trace": "trace-abc",
+          "x-magpie-account": "demo/acc-1",
+        },
+      },
+    );
+    await withCleanStreamDrain({}, async (ctx) => {
+      const res = await fetch(url, post);
+      expect(res.headers.get("content-encoding")).toBeNull();
+      expect(res.headers.get("content-length")).toBeNull();
+      expect(res.headers.get("x-custom-trace")).toBe("trace-abc");
+      expect(res.headers.get("x-magpie-account")).toBe("demo/acc-1");
+      await res.text();
+      await ctx.waitForDrains();
+    });
+  }
+});

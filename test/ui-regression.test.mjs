@@ -2,12 +2,31 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import vm from "node:vm";
 import { evaluateVerdict } from "../lib/detect.mjs";
 import { createJobManager } from "../lib/jobs.mjs";
 import { createStore } from "../lib/store.mjs";
 import {
-  endpointOrigin, externalCredentials, historyPath, parseBatchExternalKeys, refreshMessage, sampleRoutingSummary,
-  sampleExplanation, syncCredentialOrigin, verdictExplanation, candidateExplanation, fmtPct,
+  SUPPORTED_SERVICE_TIERS,
+  candidateExplanation,
+  classify403Response,
+  endpointOrigin,
+  externalCredentials,
+  filterSupportedServiceTiers,
+  fmtPct,
+  formatHistoryDiff,
+  historyPath,
+  parseBatchExternalKeys,
+  planFreshTokenReload,
+  refreshMessage,
+  resolveEffectiveEffort,
+  resolveSpecificTargetAccounts,
+  resolveTargetDialogApi,
+  sampleExplanation,
+  sampleRoutingSummary,
+  shouldApplyHelloProviderAction,
+  syncCredentialOrigin,
+  verdictExplanation,
 } from "../ui/workbench-helpers.js";
 
 describe("verdict and ranking explanations", () => {
@@ -263,6 +282,451 @@ describe("workbench views", () => {
       expect(status.tone).toBe("warn");
       expect(status.text).toContain("联网更新失败");
       expect(status.text).toContain("2026-12-22");
+    }
+  });
+});
+
+describe("workbench P0/P1/P2 regressions", () => {
+  const workbenchJs = readFileSync(join(import.meta.dir, "..", "ui", "workbench.js"), "utf8");
+  const workbenchHtml = readFileSync(join(import.meta.dir, "..", "ui", "workbench.html"), "utf8");
+  const pageJs = readFileSync(join(import.meta.dir, "..", "page", "app.js"), "utf8");
+  const pageHtml = readFileSync(join(import.meta.dir, "..", "page", "index.html"), "utf8");
+
+  test("external mode never injects default effort:low unless explicitly overridden", () => {
+    expect(resolveEffectiveEffort({ sourceMode: "external", quickThink: "low", overrideEffort: "", model: null })).toBeUndefined();
+    expect(resolveEffectiveEffort({ sourceMode: "external", quickThink: "default", overrideEffort: "", model: null })).toBeUndefined();
+    expect(resolveEffectiveEffort({ sourceMode: "external", quickThink: "low", overrideEffort: "high", model: null })).toBe("high");
+    expect(resolveEffectiveEffort({ sourceMode: "magpie", quickThink: "low", overrideEffort: "", model: { reasoning: false } })).toBeUndefined();
+    expect(
+      resolveEffectiveEffort({
+        sourceMode: "magpie",
+        quickThink: "low",
+        overrideEffort: "",
+        model: { reasoning: true, reasoningLevels: ["none", "low", "high"] },
+      }),
+    ).toBe("none");
+    expect(
+      resolveEffectiveEffort({
+        sourceMode: "magpie",
+        quickThink: "low",
+        overrideEffort: "",
+        model: { reasoning: true, reasoningLevels: ["low", "medium", "high"] },
+      }),
+    ).toBe("low");
+    expect(
+      resolveEffectiveEffort({
+        sourceMode: "magpie",
+        quickThink: "default",
+        overrideEffort: "",
+        model: { reasoning: true, reasoningLevels: ["low", "high"] },
+      }),
+    ).toBeUndefined();
+    expect(workbenchJs).toContain("renderAdvancedOverrideSelects(null, { resetValue: modeChanged })");
+  });
+
+  test("403 origin_forbidden never reloads and invalid_token enforces a per-session reload guard", () => {
+    expect(classify403Response({ error: "Origin not allowed", code: "origin_forbidden" })).toEqual({
+      code: "origin_forbidden",
+      shouldReload: false,
+      message: "Origin not allowed",
+    });
+    expect(classify403Response({ code: "origin_forbidden" })).toEqual({
+      code: "origin_forbidden",
+      shouldReload: false,
+      message: "Forbidden (origin)",
+    });
+    expect(classify403Response({ error: "Invalid token", code: "invalid_token" })).toEqual({
+      code: "invalid_token",
+      shouldReload: true,
+      message: "Invalid token",
+    });
+    expect(classify403Response({})).toEqual({
+      code: "invalid_token",
+      shouldReload: true,
+      message: "Forbidden (403)",
+    });
+
+    const mem = new Map();
+    const storage = {
+      getItem: (k) => (mem.has(k) ? mem.get(k) : null),
+      setItem: (k, v) => mem.set(k, String(v)),
+    };
+
+    const first = planFreshTokenReload({
+      href: "http://127.0.0.1:43881/workbench",
+      tokenAccepted: true,
+      storage,
+      now: 100_000,
+    });
+    expect(first.reload).toBe(true);
+    expect(first.nextHref).toContain("reauth=100000");
+
+    // Even when GET /api/health flips tokenAccepted=true right after reload, a second 403 within 10s must NOT loop.
+    const secondSameUrl = planFreshTokenReload({
+      href: first.nextHref,
+      tokenAccepted: true,
+      storage,
+      now: 102_000,
+    });
+    expect(secondSameUrl.reload).toBe(false);
+
+    // Even if a reverse proxy stripped ?reauth from the URL, sessionStorage guard still blocks the loop.
+    const secondStripped = planFreshTokenReload({
+      href: "http://127.0.0.1:43881/workbench",
+      tokenAccepted: true,
+      storage,
+      now: 103_000,
+    });
+    expect(secondStripped.reload).toBe(false);
+    expect(secondStripped.reason).toBe("session_guard");
+
+    // Even if sessionStorage is unavailable, the ?reauth timestamp window still blocks the loop.
+    const secondNoStorage = planFreshTokenReload({
+      href: first.nextHref,
+      tokenAccepted: true,
+      storage: null,
+      now: 104_000,
+    });
+    expect(secondNoStorage.reload).toBe(false);
+    expect(secondNoStorage.reason).toBe("window_guard");
+
+    // If token was never accepted after ?reauth, stay blocked even after window expires.
+    const unaccepted = planFreshTokenReload({
+      href: first.nextHref,
+      tokenAccepted: false,
+      storage,
+      now: 120_000,
+    });
+    expect(unaccepted.reload).toBe(false);
+    expect(unaccepted.reason).toBe("already_reauthed_unaccepted");
+
+    // Genuine server restart after the 10s window with tokenAccepted=true recovers cleanly.
+    const recovered = planFreshTokenReload({
+      href: first.nextHref,
+      tokenAccepted: true,
+      storage,
+      now: 115_000,
+    });
+    expect(recovered.reload).toBe(true);
+    expect(recovered.nextHref).toContain("reauth=115000");
+  });
+
+  test("serviceTiers filter handles strings and object entries while omitting default/unsupported values", () => {
+    expect(filterSupportedServiceTiers(["default", "flex", "priority", "fast", "auto", "ultrafast", "FAST"])).toEqual([
+      "flex",
+      "fast",
+      "ultrafast",
+    ]);
+    expect(filterSupportedServiceTiers(["default", "priority", "auto"])).toEqual([]);
+    expect(
+      filterSupportedServiceTiers([
+        { id: "priority", name: "Fast", description: "2x speed, increased usage" },
+        { id: "ultrafast", name: "Ultrafast", description: "" },
+      ]),
+    ).toEqual(["ultrafast"]);
+    expect(
+      filterSupportedServiceTiers([
+        { id: "priority", name: "Fast", description: "2x speed" },
+        { id: "auto", name: "Auto" },
+        { id: {} },
+        {},
+        null,
+      ]),
+    ).toEqual([]);
+    expect(
+      filterSupportedServiceTiers([
+        { id: "FAST", name: "Fast" },
+        { id: "", tier: "flex" },
+        { value: "ultrafast" },
+        { id: "default" },
+        { id: "ultrafast" },
+      ]),
+    ).toEqual(["fast", "flex", "ultrafast"]);
+    expect(filterSupportedServiceTiers([])).toEqual(SUPPORTED_SERVICE_TIERS);
+    expect(filterSupportedServiceTiers(undefined)).toEqual(SUPPORTED_SERVICE_TIERS);
+
+    // Ensure workbench UI wires both #a-service-tier, #t-service-tier, and metadata badge through filterSupportedServiceTiers
+    expect(workbenchJs).toContain("syncTargetServiceTierOptions(");
+    expect(workbenchJs).toContain("filterSupportedServiceTiers(model.serviceTiers)");
+    expect(workbenchHtml).toContain('<link rel="icon" type="image/svg+xml" href="./icon.svg">');
+  });
+
+  test("Magpie target dialog hides gemini and preserves recommendedApi on add", () => {
+    expect(resolveTargetDialogApi({ item: null, mode: "magpie", currentApi: "responses" })).toBe("responses");
+    expect(resolveTargetDialogApi({ item: null, mode: "magpie", recommendedApi: "messages" })).toBe("messages");
+    expect(resolveTargetDialogApi({ item: null, mode: "magpie", recommendedApi: "gemini" })).toBe("chat_completions");
+    expect(resolveTargetDialogApi({ item: { api: "gemini" }, mode: "magpie" })).toBe("chat_completions");
+    expect(resolveTargetDialogApi({ item: { api: "messages" }, mode: "magpie" })).toBe("messages");
+    expect(resolveTargetDialogApi({ item: { api: "gemini" }, mode: "external" })).toBe("gemini");
+    expect(resolveTargetDialogApi({ item: null, mode: "external", currentApi: "responses" })).toBe("chat_completions");
+    expect(workbenchJs).toContain("syncTargetApiOptionsForMode(mode)");
+  });
+
+  test("editing specific Magpie target preserves accountPins and labels when catalog accounts are unavailable", () => {
+    const emptyCatalog = resolveSpecificTargetAccounts({
+      catalogAccounts: [],
+      selectedPins: ["pin-a", "pin-b"],
+      savedLabels: { "pin-a": "Work A", "pin-b": "Work B" },
+    });
+    expect(emptyCatalog).toEqual({
+      accountPins: ["pin-a", "pin-b"],
+      accountLabels: { "pin-a": "Work A", "pin-b": "Work B" },
+    });
+
+    const partialCatalog = resolveSpecificTargetAccounts({
+      catalogAccounts: [{ pin: "pin-a", label: "Work A (Fresh)" }],
+      selectedPins: new Set(["pin-a", "pin-b"]),
+      savedLabels: { "pin-a": "Work A (Old)", "pin-b": "Work B" },
+    });
+    expect(partialCatalog).toEqual({
+      accountPins: ["pin-a", "pin-b"],
+      accountLabels: { "pin-a": "Work A (Fresh)", "pin-b": "Work B" },
+    });
+
+    expect(resolveSpecificTargetAccounts({ catalogAccounts: [], selectedPins: [] }).accountPins).toEqual([]);
+  });
+
+  test("typing Base URL from scratch does not clear keys mid-typing, while committed origin changes still wipe keys", () => {
+    const fields = {
+      "e-baseurl": { value: "https://a" },
+      "e-apikey": { value: "sk-demo-key" },
+      "e-apikeys-batch": { value: "" },
+      "e-probe-key": { value: "" },
+      "e-use-labels": { checked: false },
+    };
+    const form = (name) => fields[name];
+    // Before an origin is committed (previous === ""), committing initial URL does not clear entered keys.
+    const initialCommit = syncCredentialOrigin("", form);
+    expect(initialCommit.cleared).toBe(false);
+    expect(fields["e-apikey"].value).toBe("sk-demo-key");
+
+    // Once committed, changing to a different origin must still clear keys.
+    fields["e-baseurl"].value = "https://other.invalid/v1";
+    const changed = syncCredentialOrigin(initialCommit.origin, form);
+    expect(changed.cleared).toBe(true);
+    expect(fields["e-apikey"].value).toBe("");
+
+    // Ensure Base URL inputs bind origin sync on change/blur rather than wiping mid-typing on input.
+    expect(workbenchJs).toContain('$("e-baseurl").addEventListener("input", resetProbe);');
+    expect(workbenchJs).toContain('$("e-baseurl").addEventListener("change",');
+    expect(workbenchJs).toContain('$("e-baseurl").addEventListener("blur",');
+    expect(workbenchJs).not.toContain('$("t-baseurl").addEventListener("input", syncTargetOrigin)');
+    expect(workbenchJs).toContain('$("t-baseurl").addEventListener("change", syncTargetOrigin)');
+    expect(workbenchJs).toContain('$("t-baseurl").addEventListener("blur", syncTargetOrigin)');
+  });
+
+  test("history diffTag avoids identical Model X -> Model X when only verdict or raw snapshot changed", () => {
+    const fmt = (code) => ({ match: "Match", insufficient: "Insufficient", error: "Failed" }[code] || code || "?");
+
+    const unchanged = formatHistoryDiff(
+      {
+        verdict: { code: "match" },
+        analysis: { prediction: "claude-3-7", prediction_name: "Claude 3.7" },
+        previous: { verdictCode: "match", prediction: "claude-3-7", predictionName: "Claude 3.7" },
+      },
+      "en",
+      fmt,
+    );
+    expect(unchanged.changed).toBe(false);
+
+    // Same prediction, verdict changed: show verdict transition instead of Claude 3.7 -> Claude 3.7
+    const verdictOnly = formatHistoryDiff(
+      {
+        verdict: { code: "match" },
+        analysis: { prediction: "claude-3-7", prediction_name: "Claude 3.7" },
+        previous: { verdictCode: "insufficient", prediction: "claude-3-7", predictionName: "Claude 3.7" },
+      },
+      "en",
+      fmt,
+    );
+    expect(verdictOnly.changed).toBe(true);
+    expect(verdictOnly.text).toBe("Changed: Insufficient → Match");
+
+    // Different raw model IDs sharing the same display name: show distinct raw model IDs
+    const sameDisplayName = formatHistoryDiff(
+      {
+        verdict: { code: "version_mismatch" },
+        analysis: { prediction: "deepseek-v4-1214", prediction_name: "DeepSeek V4" },
+        previous: { verdictCode: "match", prediction: "deepseek-v4-1017", predictionName: "DeepSeek V4" },
+      },
+      "en",
+      fmt,
+    );
+    expect(sameDisplayName.text).toBe("Changed: deepseek-v4-1017 → deepseek-v4-1214");
+
+    // Error -> Match transition
+    const fromError = formatHistoryDiff(
+      {
+        verdict: { code: "match" },
+        analysis: { prediction: "gpt-5", prediction_name: "GPT-5" },
+        previous: { verdictCode: "error", prediction: null, predictionName: null },
+      },
+      "en",
+      fmt,
+    );
+    expect(fromError.text).toBe("Changed: Failed → GPT-5");
+  });
+
+  test("late host hello does not re-trigger an already-handled provider action", () => {
+    expect(
+      shouldApplyHelloProviderAction({
+        pendingActionProvider: null,
+        actionHandled: true,
+        helloProvider: { id: "openai" },
+      }),
+    ).toBe(false);
+    expect(
+      shouldApplyHelloProviderAction({
+        pendingActionProvider: { id: "openai" },
+        actionHandled: false,
+        helloProvider: { id: "openai" },
+      }),
+    ).toBe(false);
+    expect(
+      shouldApplyHelloProviderAction({
+        pendingActionProvider: null,
+        actionHandled: false,
+        helloProvider: { id: "anthropic" },
+      }),
+    ).toBe(true);
+    expect(
+      shouldApplyHelloProviderAction({
+        pendingActionProvider: null,
+        actionHandled: false,
+        helloProvider: { id: "   " },
+      }),
+    ).toBe(false);
+  });
+
+  test("SSE auto_update preserves dirty schedule form, cred pool selects are enhanced with keyboard nav, and lang switch re-renders dynamic views", () => {
+    expect(workbenchJs).toContain("loadScheduleAndTargets({ preserveDirty: true })");
+    expect(workbenchJs).toContain("if (!preserveDirty || !scheduleFormDirty)");
+    expect(workbenchJs).toContain('box.querySelectorAll("select").forEach(enhanceSelect);');
+    expect(workbenchJs).toContain('e.key === "ArrowDown"');
+    expect(workbenchJs).toContain('e.key === "ArrowUp"');
+    expect(workbenchJs).toContain('e.key === "Enter"');
+    expect(workbenchJs).toContain('e.key === "Escape"');
+    expect(workbenchJs).toContain("updateBankStatusPill(lastDetectorState || healthState?.detector)");
+    expect(workbenchJs).toContain("if (targetsLoaded) renderTargets();");
+    expect(workbenchJs).toContain("if (historyLoaded) renderHistory(cachedHistoryItems);");
+    expect(workbenchJs).toContain("if (currentManualJob) renderManualJob(currentManualJob);");
+    expect(workbenchJs).toContain("if (currentAutoJob) renderAutoJob(currentAutoJob);");
+  });
+
+  test("shell page reflects newly saved port in #service-url even when window.magpie.service was injected with an older loopback port", async () => {
+    const listeners = new Map();
+    const elements = new Map();
+    const makeEl = (id, init = {}) => {
+      const el = {
+        id,
+        value: "",
+        textContent: "",
+        disabled: false,
+        hidden: false,
+        dataset: {},
+        addEventListener(type, fn) {
+          listeners.set(`${id}:${type}`, fn);
+        },
+        ...init,
+      };
+      elements.set(id, el);
+      return el;
+    };
+    for (const id of [
+      "open-workbench",
+      "service-url",
+      "gateway-url",
+      "provider-summary",
+      "settings-form",
+      "port-input",
+      "gateway-input",
+      "save-options",
+      "random-port",
+      "status",
+    ]) {
+      makeEl(id);
+    }
+    let storedOpts = { port: 43881, gatewayUrl: "http://127.0.0.1:3425" };
+    const magpie = {
+      service: "http://127.0.0.1:43881/",
+      ready: Promise.resolve({ lang: "en", dark: false }),
+      onTheme: () => {},
+      options: {
+        get: async () => ({ ...storedOpts }),
+        set: async (next) => {
+          storedOpts = { ...next };
+          return { ...storedOpts };
+        },
+      },
+      read: async () => [],
+    };
+    const sandbox = {
+      window: {
+        magpie,
+        addEventListener: () => {},
+        removeEventListener: () => {},
+      },
+      magpie,
+      document: {
+        documentElement: { lang: "zh" },
+        getElementById: (id) => elements.get(id) || null,
+        querySelectorAll: () => [],
+        addEventListener: () => {},
+        removeEventListener: () => {},
+      },
+      location: {
+        href: "http://127.0.0.1:43881/page/?settings=1",
+        search: "?settings=1",
+        hostname: "127.0.0.1",
+        assign: () => {},
+      },
+      navigator: { language: "en-US" },
+      performance: { getEntriesByType: () => [] },
+      getComputedStyle: () => ({ getPropertyValue: () => "" }),
+      URL,
+      URLSearchParams,
+      TextEncoder,
+      btoa,
+      setTimeout,
+      clearTimeout,
+      Promise,
+    };
+    sandbox.window.location = sandbox.location;
+    vm.runInNewContext(pageJs, sandbox);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(elements.get("service-url").textContent).toBe("http://127.0.0.1:43881");
+
+    elements.get("port-input").value = "45123";
+    await listeners.get("save-options:click")();
+    expect(elements.get("service-url").textContent).toBe("http://127.0.0.1:45123");
+  });
+
+  test("i18n zh/en dictionaries stay in full parity across workbench and shell page", () => {
+    const extractI18n = (src) => {
+      const m = src.match(/const I18N = (\{[\s\S]*?\n  \});/);
+      expect(m).toBeTruthy();
+      return vm.runInNewContext(`(${m[1]})`);
+    };
+
+    const wbI18n = extractI18n(workbenchJs);
+    const wbZhKeys = Object.keys(wbI18n.zh).sort();
+    const wbEnKeys = Object.keys(wbI18n.en).sort();
+    expect(wbZhKeys).toEqual(wbEnKeys);
+
+    for (const m of workbenchHtml.matchAll(/data-t="([^"]+)"/g)) {
+      expect(wbI18n.zh).toHaveProperty(m[1]);
+      expect(wbI18n.en).toHaveProperty(m[1]);
+    }
+    for (const m of workbenchJs.matchAll(/\bt\("([^"]+)"\)/g)) {
+      expect(wbI18n.zh).toHaveProperty(m[1]);
+      expect(wbI18n.en).toHaveProperty(m[1]);
+    }
+
+    const pageI18n = extractI18n(pageJs);
+    expect(Object.keys(pageI18n.zh).sort()).toEqual(Object.keys(pageI18n.en).sort());
+    for (const m of pageHtml.matchAll(/data-t="([^"]+)"/g)) {
+      expect(pageI18n.zh).toHaveProperty(m[1]);
+      expect(pageI18n.en).toHaveProperty(m[1]);
     }
   });
 });

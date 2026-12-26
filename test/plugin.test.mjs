@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { EventEmitter } from "node:events";
 import { mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -40,6 +41,7 @@ import {
 } from "../lib/notify.mjs";
 import { createScheduler } from "../lib/schedule.mjs";
 import {
+  buildCredentialsAsync,
   isDpapiSupported,
   protectSecretDpapi,
   protectSecretDpapiAsync,
@@ -49,7 +51,7 @@ import {
   unprotectSecretDpapiAsync,
   validateBaseUrl,
 } from "../lib/secrets.mjs";
-import { createLoopbackServer, PLUGIN_SIGNATURE, TOKEN_HEADER } from "../lib/server.mjs";
+import { createLoopbackServer, defaultOpenExternalUrl, PLUGIN_SIGNATURE, TOKEN_HEADER } from "../lib/server.mjs";
 import { createStore } from "../lib/store.mjs";
 import {
   aggregateUsage,
@@ -236,10 +238,42 @@ describe("verdict & normalization", () => {
 });
 
 describe("secrets & url validation", () => {
-  test("validates base URLs and rejects embedded credentials", () => {
+  test("validates base URLs and rejects embedded credentials, fragments, and disallowed queries", () => {
     expect(validateBaseUrl("https://api.example.com/v1/")).toBe("https://api.example.com/v1");
     expect(() => validateBaseUrl("ftp://example.com")).toThrow();
     expect(() => validateBaseUrl("https://user:pass@example.com/v1")).toThrow();
+    expect(() => validateBaseUrl("https://api.example.com/v1#section")).toThrow(/fragment/i);
+    expect(() => validateBaseUrl("https://api.example.com/v1#")).toThrow(/fragment/i);
+    expect(() => validateBaseUrl("https://api.example.com/v1?key=secret")).toThrow(/query/i);
+    expect(() => validateBaseUrl("https://api.example.com/v1?")).toThrow(/query/i);
+    expect(() => validateBaseUrl("https://api.example.com/v1?alt=sse")).toThrow(/query/i);
+    expect(() =>
+      validateBaseUrl("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:generateContent?alt=sse"),
+    ).toThrow(/query/i);
+    expect(() =>
+      validateBaseUrl("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?key=AIza"),
+    ).toThrow(/query/i);
+    const geminiStream =
+      "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse";
+    expect(validateBaseUrl(geminiStream)).toBe(geminiStream);
+  });
+
+  test("buildCredentialsAsync rejects duplicate IDs, :: delimiter, and control characters", async () => {
+    await expect(
+      buildCredentialsAsync([
+        { id: "dup-1", label: "A", auth: { type: "env", envVar: "TEST_A" } },
+        { id: "dup-1", label: "B", auth: { type: "env", envVar: "TEST_B" } },
+      ]),
+    ).rejects.toThrow(/Duplicate credential ID/);
+    await expect(
+      buildCredentialsAsync([{ id: "bad::id", label: "A", auth: { type: "env", envVar: "TEST_A" } }]),
+    ).rejects.toThrow(/::/);
+    await expect(
+      buildCredentialsAsync([{ id: "bad\nid", label: "A", auth: { type: "env", envVar: "TEST_A" } }]),
+    ).rejects.toThrow(/invalid characters/i);
+    await expect(
+      buildCredentialsAsync([{ id: "bad\u0000id", label: "A", auth: { type: "env", envVar: "TEST_A" } }]),
+    ).rejects.toThrow(/invalid characters/i);
   });
 
   test("strips secret fields recursively", () => {
@@ -270,11 +304,20 @@ describe("secrets & url validation", () => {
   });
 
   if (isDpapiSupported()) {
-    test("Windows DPAPI encrypt/decrypt round-trip works via stdin", () => {
+    test("Windows DPAPI encrypt/decrypt round-trip works via stdin (ASCII and non-ASCII UTF-8)", async () => {
       const secret = "sk-test-dpapi-roundtrip-9876543210";
       const cipher = protectSecretDpapi(secret);
       expect(cipher).not.toContain(secret);
       expect(unprotectSecretDpapi(cipher)).toBe(secret);
+
+      const unicodeSecret = "sk-测试-日本語-한국어-123";
+      const unicodeCipher = protectSecretDpapi(unicodeSecret);
+      expect(unicodeCipher).not.toContain(unicodeSecret);
+      expect(unprotectSecretDpapi(unicodeCipher)).toBe(unicodeSecret);
+
+      const asyncCipher = await protectSecretDpapiAsync(unicodeSecret);
+      expect(asyncCipher).not.toContain(unicodeSecret);
+      expect(await unprotectSecretDpapiAsync(asyncCipher)).toBe(unicodeSecret);
     });
   }
 });
@@ -1772,7 +1815,13 @@ describe("reference bank coverage, serviceTier, async DPAPI, scheduler & webhook
 
     const normalIcon = await localFetch(`http://127.0.0.1:${server.port}/icon.svg`);
     expect(normalIcon.status).toBe(200);
+    expect(normalIcon.headers.get("content-type")).toContain("image/svg+xml");
     expect(normalIcon.headers.get("cache-control")).toContain("max-age");
+    expect(normalIcon.headers.get("x-content-type-options")).toBe("nosniff");
+
+    const faviconRes = await localFetch(`http://127.0.0.1:${server.port}/favicon.ico`);
+    expect(faviconRes.status).toBe(204);
+    expect(faviconRes.headers.get("x-content-type-options")).toBe("nosniff");
 
     // Verify unlisted account catalog filters obvious non-chat models by ID while keeping chat models
     const parsed = parseMagpieCatalog([], "http://127.0.0.1:3425", {
@@ -2817,6 +2866,371 @@ describe("multi-account & multi-key detection, scheduling, adaptive sampling & i
     await scheduler.runBatch([t], "manual_target");
     expect(toasts.length).toBe(3);
 
+    jobs.stopAll();
+    scheduler.stop();
+  });
+
+  test("server security & API validation regressions (403 codes, reverse proxy origin/CSP, detect baseUrl, magpie gemini, PUT transitions, multi-cred targetId, open-link error guard)", async () => {
+    const dir = makeTempDir();
+    const store = createStore({ dataDir: dir });
+    process.env.TEST_MC_DISABLED = "sk-disabled-first";
+    process.env.TEST_MC_ENABLED = "sk-enabled-second";
+
+    const probeCalls = [];
+    let manualStarts = 0;
+    let manualBatchStarts = 0;
+    const detectSeen = [];
+
+    const jobs = createJobManager({
+      store,
+      notifyImpl: () => ({ sent: false }),
+      runDetectionImpl: async (cfg) => {
+        detectSeen.push(cfg);
+        return {
+          sourceMode: cfg.sourceMode,
+          baseUrl: cfg.baseUrl,
+          claimedModel: cfg.model,
+          api: cfg.api,
+          durationMs: 10,
+          samples: [{ index: 0, state: "complete", count: 300, expected_count: 300, parsedText: "1 2 3" }],
+          analysis: makeAnalysis(),
+          verdict: { code: "match", severity: "ok", probability: 0.95 },
+          error: null,
+        };
+      },
+    });
+    const origStart = jobs.startManualJob.bind(jobs);
+    const origBatchStart = jobs.startManualBatchJob.bind(jobs);
+    jobs.startManualJob = (...args) => {
+      manualStarts++;
+      return origStart(...args);
+    };
+    jobs.startManualBatchJob = (...args) => {
+      manualBatchStarts++;
+      return origBatchStart(...args);
+    };
+
+    const scheduler = createScheduler({ store, jobs });
+    const server = createLoopbackServer({
+      port: 0,
+      store,
+      jobs,
+      scheduler,
+      getGatewayUrl: () => "https://127.0.0.1:9443",
+      probeProtocolImpl: async (cfg) => {
+        probeCalls.push(cfg);
+        return { ok: true, detectedApi: "chat_completions", attempts: [] };
+      },
+    });
+    server.start();
+    activeServers.push(server);
+
+    const base = `http://127.0.0.1:${server.port}`;
+    const authHeaders = { [TOKEN_HEADER]: server.token, "content-type": "application/json" };
+
+    // 1. 403 JSON contract: invalid_token vs origin_forbidden
+    const badTok = await localFetch(`${base}/api/health`, { headers: { [TOKEN_HEADER]: "wrong-token" } });
+    expect(badTok.status).toBe(403);
+    expect(await badTok.json()).toEqual({ error: "Forbidden", code: "invalid_token" });
+
+    const badOrig = await localFetch(`${base}/api/health`, {
+      headers: { [TOKEN_HEADER]: server.token, origin: "https://evil.example" },
+    });
+    expect(badOrig.status).toBe(403);
+    expect(badOrig.headers.get("access-control-allow-origin")).toBeNull();
+    expect(await badOrig.json()).toEqual({ error: "Origin forbidden", code: "origin_forbidden" });
+
+    // Cross-site request with spoofed forwarded host or referer must stay blocked
+    const spoofedFwd = await localFetch(`${base}/api/health`, {
+      headers: {
+        [TOKEN_HEADER]: server.token,
+        origin: "https://evil.example",
+        "x-forwarded-host": "evil.example",
+        "x-forwarded-proto": "https",
+        "sec-fetch-site": "cross-site",
+      },
+    });
+    expect(spoofedFwd.status).toBe(403);
+    expect((await spoofedFwd.json()).code).toBe("origin_forbidden");
+
+    const spoofedRef = await localFetch(`${base}/api/health`, {
+      headers: {
+        [TOKEN_HEADER]: server.token,
+        origin: "https://evil.example",
+        referer: "https://evil.example/_magpie/service/magpie-fingerprint/workbench",
+      },
+    });
+    expect(spoofedRef.status).toBe(403);
+    expect((await spoofedRef.json()).code).toBe("origin_forbidden");
+
+    // Configured loopback gateway origin is allowed by originOK and included in CSP frame-ancestors without bare *
+    const gwOk = await localFetch(`${base}/api/health`, {
+      headers: { [TOKEN_HEADER]: server.token, origin: "https://127.0.0.1:9443" },
+    });
+    expect(gwOk.status).toBe(200);
+
+    const wbRes = await localFetch(`${base}/workbench`);
+    const csp = wbRes.headers.get("content-security-policy") || "";
+    expect(csp).toContain("https://127.0.0.1:9443");
+    expect(csp.split(/\s+/)).not.toContain("*");
+
+    // Safe reverse-proxied same-origin requests (X-Forwarded-Host match OR Sec-Fetch-Site: same-origin + /_magpie/service/ Referer)
+    const proxyFwdOk = await localFetch(`${base}/api/health`, {
+      headers: {
+        [TOKEN_HEADER]: server.token,
+        origin: "https://magpie.remote.example",
+        "x-forwarded-host": "magpie.remote.example",
+        "x-forwarded-proto": "https",
+        "sec-fetch-site": "same-origin",
+      },
+    });
+    expect(proxyFwdOk.status).toBe(200);
+
+    const proxyRefOk = await localFetch(`${base}/api/health`, {
+      headers: {
+        [TOKEN_HEADER]: server.token,
+        origin: "https://magpie.remote.example",
+        "sec-fetch-site": "same-origin",
+        referer: "https://magpie.remote.example/_magpie/service/magpie-fingerprint/workbench",
+      },
+    });
+    expect(proxyRefOk.status).toBe(200);
+
+    // 2. POST /api/detect synchronously pre-validates external baseUrl (single & batch) BEFORE starting jobs
+    const badSingleDetect = await localFetch(`${base}/api/detect`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        sourceMode: "external",
+        baseUrl: "https://user:secret@relay.example.com/v1",
+        apiKey: "sk-123",
+        model: "gpt-5",
+      }),
+    });
+    expect(badSingleDetect.status).toBe(400);
+    expect(manualStarts).toBe(0);
+
+    const badBatchDetect = await localFetch(`${base}/api/detect`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        sourceMode: "external",
+        baseUrl: "https://user:secret@relay.example.com/v1",
+        keys: [
+          { label: "K1", apiKey: "sk-1" },
+          { label: "K2", apiKey: "sk-2" },
+        ],
+        model: "gpt-5",
+      }),
+    });
+    expect(badBatchDetect.status).toBe(400);
+    expect(manualBatchStarts).toBe(0);
+    expect(jobs.snapshot().manualJob).toBeNull();
+
+    // 3. Disallow gemini for Magpie targets at save time (POST & PUT)
+    const badMagpiePost = await localFetch(`${base}/api/targets`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        sourceMode: "magpie",
+        providerId: "google",
+        magpieModelId: "google/gemini-2.5-pro",
+        model: "gemini-2.5-pro",
+        api: "gemini",
+      }),
+    });
+    expect(badMagpiePost.status).toBe(400);
+    expect((await badMagpiePost.json()).error).toBe(
+      "Magpie gateway models use chat_completions, responses, or messages",
+    );
+
+    const createdMagpie = (
+      await (
+        await localFetch(`${base}/api/targets`, {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({
+            sourceMode: "magpie",
+            providerId: "openai",
+            providerName: "OpenAI Display",
+            magpieModelId: "openai/gpt-5",
+            model: "gpt-5",
+            api: "responses",
+          }),
+        })
+      ).json()
+    ).target;
+
+    const badMagpiePut = await localFetch(`${base}/api/targets/${createdMagpie.id}`, {
+      method: "PUT",
+      headers: authHeaders,
+      body: JSON.stringify({ api: "gemini" }),
+    });
+    expect(badMagpiePut.status).toBe(400);
+    expect((await badMagpiePut.json()).error).toBe(
+      "Magpie gateway models use chat_completions, responses, or messages",
+    );
+
+    // 4a. PUT magpie -> external MUST require explicit baseUrl (never inherit gateway baseUrl)
+    const switchNoUrl = await localFetch(`${base}/api/targets/${createdMagpie.id}`, {
+      method: "PUT",
+      headers: authHeaders,
+      body: JSON.stringify({
+        sourceMode: "external",
+        model: "gpt-5",
+        auth: { type: "env", envVar: "TEST_MC_ENABLED" },
+      }),
+    });
+    expect(switchNoUrl.status).toBe(400);
+
+    // 4b. PUT magpie target to different providerId without providerName resets stale providerName
+    const switchProviderRes = await localFetch(`${base}/api/targets/${createdMagpie.id}`, {
+      method: "PUT",
+      headers: authHeaders,
+      body: JSON.stringify({
+        sourceMode: "magpie",
+        providerId: "anthropic",
+        magpieModelId: "anthropic/claude-opus-4-5",
+        api: "messages",
+      }),
+    });
+    expect(switchProviderRes.status).toBe(200);
+    const updatedMagpie = (await switchProviderRes.json()).target;
+    expect(updatedMagpie.providerId).toBe("anthropic");
+    expect(updatedMagpie.providerName).toBe("anthropic");
+
+    // 4c. Multi-credential targetId resolution in /api/probe and /api/detect
+    const multiTarget = (
+      await (
+        await localFetch(`${base}/api/targets`, {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({
+            sourceMode: "external",
+            alias: "Multi Pool",
+            baseUrl: "https://relay.example.com/v1",
+            model: "gpt-5",
+            credentialMode: "multi",
+            credentials: [
+              { id: "c-disabled", label: "Disabled First", enabled: false, auth: { type: "env", envVar: "TEST_MC_DISABLED" } },
+              { id: "c-enabled", label: "Enabled Second", enabled: true, auth: { type: "env", envVar: "TEST_MC_ENABLED" } },
+            ],
+          }),
+        })
+      ).json()
+    ).target;
+
+    // Without credentialId -> picks first ENABLED credential (c-enabled), not disabled credentials[0]
+    const probeAuto = await localFetch(`${base}/api/probe`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ targetId: multiTarget.id, baseUrl: "https://relay.example.com/v1", model: "gpt-5" }),
+    });
+    expect(probeAuto.status).toBe(200);
+    expect(probeCalls[0].apiKey).toBe("sk-enabled-second");
+
+    // With explicit credentialId -> resolves that exact credential
+    const probeExplicit = await localFetch(`${base}/api/probe`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        targetId: multiTarget.id,
+        credentialId: "c-disabled",
+        baseUrl: "https://relay.example.com/v1",
+        model: "gpt-5",
+      }),
+    });
+    expect(probeExplicit.status).toBe(200);
+    expect(probeCalls[1].apiKey).toBe("sk-disabled-first");
+
+    // Unknown credentialId -> 404
+    const probeMissing = await localFetch(`${base}/api/probe`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        targetId: multiTarget.id,
+        credentialId: "non-existent",
+        baseUrl: "https://relay.example.com/v1",
+        model: "gpt-5",
+      }),
+    });
+    expect(probeMissing.status).toBe(404);
+
+    // POST /api/detect with multi-credential targetId picks first enabled credential by default
+    const detectAuto = await localFetch(`${base}/api/detect`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ targetId: multiTarget.id, baseUrl: "https://relay.example.com/v1", model: "gpt-5" }),
+    });
+    expect(detectAuto.status).toBe(202);
+    for (let i = 0; i < 40 && jobs.snapshot().manualJob?.status === "running"; i++) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    expect(detectSeen[0].apiKey).toBe("sk-enabled-second");
+    expect(detectSeen[0].credentialId).toBe("c-enabled");
+
+    // POST /api/detect with missing credentialId -> 404
+    const detectMissing = await localFetch(`${base}/api/detect`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        targetId: multiTarget.id,
+        credentialId: "does-not-exist",
+        baseUrl: "https://relay.example.com/v1",
+        model: "gpt-5",
+      }),
+    });
+    expect(detectMissing.status).toBe(404);
+
+    // All-disabled multi-credential pool without explicit credentialId -> 400
+    const allDisabled = (
+      await (
+        await localFetch(`${base}/api/targets`, {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({
+            sourceMode: "external",
+            alias: "All Disabled",
+            baseUrl: "https://relay.example.com/v1",
+            model: "gpt-5",
+            credentialMode: "multi",
+            credentials: [
+              { id: "off-1", label: "Off", enabled: false, auth: { type: "env", envVar: "TEST_MC_DISABLED" } },
+            ],
+          }),
+        })
+      ).json()
+    ).target;
+    const probeAllDisabled = await localFetch(`${base}/api/probe`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ targetId: allDisabled.id, baseUrl: "https://relay.example.com/v1", model: "gpt-5" }),
+    });
+    expect(probeAllDisabled.status).toBe(400);
+
+    // 5. defaultOpenExternalUrl attaches an error listener before unref so spawn errors don't crash Bun
+    let unrefCalled = false;
+    const fakeChild = new EventEmitter();
+    fakeChild.unref = () => {
+      unrefCalled = true;
+    };
+    const opened = defaultOpenExternalUrl("https://github.com/MyRemme/magpie-fingerprint", () => fakeChild);
+    expect(opened.opened).toBe(true);
+    expect(unrefCalled).toBe(true);
+    expect(fakeChild.listenerCount("error")).toBeGreaterThan(0);
+    expect(() => fakeChild.emit("error", new Error("ENOENT"))).not.toThrow();
+
+    // 6. registry-entry.json reflects cross-platform desktop notifications, Webhook alerts, and Windows-only DPAPI
+    const reg = JSON.parse(readFileSync(join(import.meta.dir, "..", "registry-entry.json"), "utf8"));
+    expect(reg.summary.en).toContain("Windows-only DPAPI");
+    expect(reg.summary.en).toContain("Windows/macOS/Linux");
+    expect(reg.summary.en).toContain("Webhook");
+    expect(reg.summary.zh).toContain("DPAPI");
+    expect(reg.summary.zh).toContain("Windows/macOS/Linux");
+    expect(reg.summary.zh).toContain("Webhook");
+
+    delete process.env.TEST_MC_DISABLED;
+    delete process.env.TEST_MC_ENABLED;
     jobs.stopAll();
     scheduler.stop();
   });

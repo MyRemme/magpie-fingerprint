@@ -280,3 +280,204 @@ export function refreshMessage(detector, lang) {
   const text = zh ? `联网更新失败，当前使用${source}` : `Online refresh failed. Using ${source}`;
   return { text: `${text} ${day}`.trim(), tone: "warn" };
 }
+
+export const SUPPORTED_SERVICE_TIERS = ["flex", "fast", "ultrafast"];
+export const DEFAULT_EFFORT_LEVELS = ["none", "low", "medium", "high"];
+export const REAUTH_GUARD_KEY = "magpie_fp_reauth_guard";
+
+function extractServiceTierId(entry) {
+  if (typeof entry === "string") return entry.trim().toLowerCase();
+  if (entry && typeof entry === "object") {
+    for (const candidate of [entry.id, entry.tier, entry.value]) {
+      if (typeof candidate === "string" && candidate.trim()) {
+        return candidate.trim().toLowerCase();
+      }
+    }
+  }
+  return "";
+}
+
+export function filterSupportedServiceTiers(rawTiers) {
+  if (!Array.isArray(rawTiers) || rawTiers.length === 0) {
+    return [...SUPPORTED_SERVICE_TIERS];
+  }
+  const seen = new Set();
+  const filtered = [];
+  for (const raw of rawTiers) {
+    const val = extractServiceTierId(raw);
+    if (SUPPORTED_SERVICE_TIERS.includes(val) && !seen.has(val)) {
+      seen.add(val);
+      filtered.push(val);
+    }
+  }
+  return filtered;
+}
+
+export function resolveEffectiveEffort({
+  sourceMode = "magpie",
+  overrideEffort = "",
+  quickThink = "low",
+  model = null,
+} = {}) {
+  const override = String(overrideEffort || "").trim();
+  if (override) return override;
+  if (sourceMode !== "magpie") return undefined;
+  if (quickThink === "default") return undefined;
+  if (!model || !model.reasoning) return undefined;
+  const levels = Array.isArray(model.reasoningLevels) ? model.reasoningLevels : [];
+  if (levels.includes("none")) return "none";
+  if (levels.includes("low")) return "low";
+  return levels[0] || "low";
+}
+
+export function classify403Response(data) {
+  const code = typeof data?.code === "string" ? data.code.trim() : "";
+  const error = typeof data?.error === "string" ? data.error.trim() : "";
+  if (code === "origin_forbidden") {
+    return {
+      code,
+      shouldReload: false,
+      message: error || "Forbidden (origin)",
+    };
+  }
+  return {
+    code: code || "invalid_token",
+    shouldReload: true,
+    message: error || "Forbidden (403)",
+  };
+}
+
+export function planFreshTokenReload({
+  href,
+  tokenAccepted = false,
+  storage = null,
+  now = Date.now(),
+  windowMs = 10_000,
+  maxReloads = 1,
+} = {}) {
+  const u = new URL(href);
+  if (u.searchParams.has("reauth") && !tokenAccepted) {
+    return { reload: false, reason: "already_reauthed_unaccepted" };
+  }
+  const prevParam = Number(u.searchParams.get("reauth"));
+  if (Number.isFinite(prevParam) && prevParam > 0 && now >= prevParam && now - prevParam < windowMs) {
+    return { reload: false, reason: "window_guard" };
+  }
+  let recent = [];
+  if (storage) {
+    try {
+      const raw = storage.getItem(REAUTH_GUARD_KEY);
+      const parsed = raw ? JSON.parse(raw) : [];
+      if (Array.isArray(parsed)) {
+        recent = parsed.filter((ts) => Number.isFinite(ts) && now >= ts && now - ts < windowMs);
+      }
+    } catch {
+      recent = [];
+    }
+  }
+  if (recent.length >= maxReloads) {
+    return { reload: false, reason: "session_guard" };
+  }
+  recent.push(now);
+  if (storage) {
+    try {
+      storage.setItem(REAUTH_GUARD_KEY, JSON.stringify(recent));
+    } catch {
+      // ignore storage errors; URL param still enforces windowMs guard
+    }
+  }
+  u.searchParams.set("reauth", String(now));
+  return { reload: true, nextHref: u.href };
+}
+
+export function resolveTargetDialogApi({ item = null, mode = "magpie", currentApi = "", recommendedApi = "" } = {}) {
+  const safeMagpie = (api) => (api && api !== "gemini" ? api : "chat_completions");
+  if (item?.api) {
+    return mode === "magpie" ? safeMagpie(item.api) : item.api;
+  }
+  if (mode === "magpie") {
+    return safeMagpie(recommendedApi || currentApi);
+  }
+  return "chat_completions";
+}
+
+export function resolveSpecificTargetAccounts({ catalogAccounts = [], selectedPins = [], savedLabels = {} } = {}) {
+  const selectedSet = new Set(Array.from(selectedPins || []).filter(Boolean));
+  const accounts = Array.isArray(catalogAccounts) ? catalogAccounts : [];
+  const accountLabels = {};
+  const orderedPins = [];
+  const seen = new Set();
+
+  for (const a of accounts) {
+    if (a?.pin && a?.label) accountLabels[a.pin] = a.label;
+    if (a?.pin && selectedSet.has(a.pin) && !seen.has(a.pin)) {
+      seen.add(a.pin);
+      orderedPins.push(a.pin);
+    }
+  }
+  for (const pin of selectedSet) {
+    if (!seen.has(pin)) {
+      seen.add(pin);
+      orderedPins.push(pin);
+    }
+    if (!accountLabels[pin] && savedLabels && typeof savedLabels[pin] === "string" && savedLabels[pin]) {
+      accountLabels[pin] = savedLabels[pin];
+    }
+  }
+  return { accountPins: orderedPins, accountLabels };
+}
+
+export function formatHistoryDiff(rec, lang = "zh", formatVerdict = (code) => code || "?") {
+  const prev = rec?.previous;
+  if (!prev) return null;
+  const curVerdictCode = rec?.verdict?.code || "error";
+  const prevVerdictCode = prev.verdictCode || null;
+  const curPred = rec?.analysis?.prediction ?? null;
+  const prevPred = prev.prediction ?? null;
+
+  if (prevVerdictCode === curVerdictCode && prevPred === curPred) {
+    const label = lang === "zh" ? "与上次一致" : "Unchanged";
+    return { changed: false, label, text: label };
+  }
+
+  const prefix = lang === "zh" ? "较上次变化" : "Changed";
+  const curName = rec?.analysis?.prediction_name || "";
+  const prevName = prev.predictionName || "";
+
+  let fromText;
+  let toText;
+  if (prevPred === curPred) {
+    fromText = formatVerdict(prevVerdictCode);
+    toText = formatVerdict(curVerdictCode);
+  } else {
+    const prevDisplay = prevName || prevPred || formatVerdict(prevVerdictCode);
+    const curDisplay = curName || curPred || formatVerdict(curVerdictCode);
+    if (prevDisplay !== curDisplay) {
+      fromText = prevDisplay;
+      toText = curDisplay;
+    } else if (prevPred !== curPred && (prevPred || curPred)) {
+      fromText = prevPred || formatVerdict(prevVerdictCode);
+      toText = curPred || formatVerdict(curVerdictCode);
+    } else {
+      fromText = formatVerdict(prevVerdictCode);
+      toText = formatVerdict(curVerdictCode);
+    }
+  }
+
+  return {
+    changed: true,
+    label: prefix,
+    from: fromText,
+    to: toText,
+    text: `${prefix}: ${fromText} → ${toText}`,
+  };
+}
+
+export function shouldApplyHelloProviderAction({
+  pendingActionProvider = null,
+  actionHandled = false,
+  helloProvider = null,
+} = {}) {
+  if (pendingActionProvider || actionHandled) return false;
+  return Boolean(helloProvider?.id && String(helloProvider.id).trim());
+}

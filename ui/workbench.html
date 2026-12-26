@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="fp-token" content="__FP_TOKEN__">
   <title>模型指纹检测</title>
+  <link rel="icon" type="image/svg+xml" href="./icon.svg">
   <link rel="stylesheet" href="workbench.css">
   <script src="workbench.js" type="module"></script>
 </head>
@@ -292,9 +293,9 @@
           <label class="inline-pair">
             <span data-t="defaultInterval">默认周期</span>
             <select id="sch-interval">
-              <option value="6">每 6 小时</option>
-              <option value="12">每 12 小时</option>
-              <option value="24">每 24 小时</option>
+              <option value="6" data-t="interval6h">每 6 小时</option>
+              <option value="12" data-t="interval12h">每 12 小时</option>
+              <option value="24" data-t="interval24h">每 24 小时</option>
               <option value="custom" data-t="intervalCustomOpt">自定义…</option>
             </select>
           </label>
@@ -349,7 +350,7 @@
       <div class="plugin-meta-grid">
         <div class="meta-cell">
           <span class="meta-label" data-t="metaVersion">版本</span>
-          <strong id="meta-version">v0.5.1</strong>
+          <strong id="meta-version">v0.5.2</strong>
         </div>
         <div class="meta-cell">
           <span class="meta-label" data-t="metaLicense">许可证</span>
@@ -571,7 +572,7 @@
             <label>
               <span data-t="effort">Reasoning Effort</span>
               <select id="t-effort">
-                <option value="">默认不传</option>
+                <option value="" data-t="defaultOmit">默认不传</option>
                 <option value="none">none</option>
                 <option value="low">low</option>
                 <option value="medium">medium</option>
@@ -581,7 +582,7 @@
             <label>
               <span data-t="serviceTier">服务档位 (Service Tier)</span>
               <select id="t-service-tier">
-                <option value="">默认不传</option>
+                <option value="" data-t="defaultOmit">默认不传</option>
                 <option value="flex">flex</option>
                 <option value="fast">fast</option>
                 <option value="ultrafast">ultrafast</option>
@@ -590,9 +591,9 @@
             <label>
               <span data-t="targetParallel">样本并发数</span>
               <select id="t-parallel">
-                <option value="3" selected>3（默认并发）</option>
-                <option value="2">2（中速）</option>
-                <option value="1">1（串行防 429 限流）</option>
+                <option value="3" selected data-t="parallel3">3（默认并发）</option>
+                <option value="2" data-t="parallel2">2（中速）</option>
+                <option value="1" data-t="parallel1">1（串行防 429 限流）</option>
               </select>
             </label>
             <label>
@@ -604,9 +605,9 @@
               <div class="inline-field">
                 <select id="t-interval">
                   <option value="" selected data-t="intervalFollowDefault">跟随默认周期</option>
-                  <option value="6">每 6 小时</option>
-                  <option value="12">每 12 小时</option>
-                  <option value="24">每 24 小时</option>
+                  <option value="6" data-t="interval6h">每 6 小时</option>
+                  <option value="12" data-t="interval12h">每 12 小时</option>
+                  <option value="24" data-t="interval24h">每 24 小时</option>
                   <option value="custom" data-t="intervalCustomOpt">自定义…</option>
                 </select>
                 <span id="t-interval-custom-wrap" class="custom-interval-wrap" hidden>

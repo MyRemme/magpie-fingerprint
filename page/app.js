@@ -129,6 +129,10 @@
   }
 
   function resolveDirectServiceBaseUrl() {
+    const savedPort = (() => {
+      const p = Number(savedOptions?.port);
+      return Number.isInteger(p) && p >= 1024 && p <= 65535 ? p : null;
+    })();
     const injected = window.magpie?.service;
     if (typeof injected === "string" && injected.trim()) {
       try {
@@ -140,16 +144,15 @@
           !u.hostname.endsWith(".wails.localhost") &&
           isLoopbackHost(u.hostname)
         ) {
+          if (savedPort !== null) {
+            u.port = String(savedPort);
+          }
           return u.origin;
         }
       } catch {
         // fall through to configured port
       }
     }
-    const savedPort = (() => {
-      const p = Number(savedOptions?.port);
-      return Number.isInteger(p) && p >= 1024 && p <= 65535 ? p : null;
-    })();
     const fallbackPort = savedPort ?? DEFAULT_PORT;
     return `http://127.0.0.1:${fallbackPort}`;
   }
@@ -443,7 +446,13 @@
     setStatus("saving", false);
     try {
       const current = (await magpie.options.get()) || {};
-      savedOptions = await magpie.options.set({ ...current, port, gatewayUrl: gw });
+      const updated = await magpie.options.set({ ...current, port, gatewayUrl: gw });
+      savedOptions = {
+        ...current,
+        ...(updated && typeof updated === "object" ? updated : {}),
+        port,
+        gatewayUrl: gw,
+      };
       applyTexts();
       setStatus("saved", false);
     } catch {
