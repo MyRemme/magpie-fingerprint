@@ -11,6 +11,7 @@ import {
   candidateExplanation,
   classify403Response,
   endpointOrigin,
+  enabledAccountPins,
   externalCredentials,
   filterSupportedServiceTiers,
   fmtPct,
@@ -291,6 +292,16 @@ describe("workbench P0/P1/P2 regressions", () => {
   const workbenchHtml = readFileSync(join(import.meta.dir, "..", "ui", "workbench.html"), "utf8");
   const pageJs = readFileSync(join(import.meta.dir, "..", "page", "app.js"), "utf8");
   const pageHtml = readFileSync(join(import.meta.dir, "..", "page", "index.html"), "utf8");
+
+  test("per-account checks select only enabled pins, even when all are disabled", () => {
+    const accounts = [
+      { pin: "p/first", on: true },
+      { pin: "p/off", on: false },
+      { pin: "p/last", on: true },
+    ];
+    expect([...enabledAccountPins(accounts)]).toEqual(["p/first", "p/last"]);
+    expect(enabledAccountPins(accounts.map((a) => ({ ...a, on: false }))).size).toBe(0);
+  });
 
   test("external mode never injects default effort:low unless explicitly overridden", () => {
     expect(resolveEffectiveEffort({ sourceMode: "external", quickThink: "low", overrideEffort: "", model: null })).toBeUndefined();

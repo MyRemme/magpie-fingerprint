@@ -5,6 +5,7 @@ import {
   candidateExplanation,
   classify403Response,
   endpointOrigin,
+  enabledAccountPins,
   externalCredentials,
   filterSupportedServiceTiers,
   fmtPct,
@@ -316,6 +317,7 @@ import {
       accountSingleMode: "单账号",
       accountBatchMode: "多账号批量",
       accountAutoRoute: "自动路由（默认）",
+      checkEachEnabled: "逐个检测已启用账号",
       selectEnabledAccounts: "全选已启用",
       selectAllAccounts: "全选",
       clearAccounts: "清空",
@@ -541,6 +543,7 @@ import {
       accountSingleMode: "Single",
       accountBatchMode: "Multi Batch",
       accountAutoRoute: "Auto Route (Default)",
+      checkEachEnabled: "Check each enabled account",
       selectEnabledAccounts: "Enabled Only",
       selectAllAccounts: "All",
       clearAccounts: "Clear",
@@ -1502,7 +1505,9 @@ import {
       return;
     }
     box.hidden = false;
-    const enabledCount = accounts.filter((a) => a.on).length;
+    const enabledPins = enabledAccountPins(accounts);
+    const enabledCount = enabledPins.size;
+    $("btn-m-acc-each").hidden = enabledCount === 0;
     if ($("m-account-count")) {
       $("m-account-count").textContent =
         lang === "zh" ? `${enabledCount} 启用 / 共 ${accounts.length}` : `${enabledCount} on / ${accounts.length}`;
@@ -1511,9 +1516,7 @@ import {
     if (lastAccountProviderId !== provider.id) {
       lastAccountProviderId = provider.id;
       selectedAccountPin = "";
-      selectedBatchAccountPins = new Set(
-        (enabledCount > 0 ? accounts.filter((a) => a.on) : accounts).map((a) => a.pin),
-      );
+      selectedBatchAccountPins = enabledPins;
     } else {
       const validPins = new Set(accounts.map((a) => a.pin));
       if (selectedAccountPin && !validPins.has(selectedAccountPin)) selectedAccountPin = "";
@@ -1551,11 +1554,16 @@ import {
     updateDetectAccountSelectedNote(found?.provider?.accounts || []);
   });
 
-  $("btn-m-acc-enabled")?.addEventListener("click", () => {
+  function selectEnabledAccounts() {
     const accounts = findModelEntry(selectedModelId)?.provider?.accounts || [];
-    selectedBatchAccountPins = new Set(accounts.filter((a) => a.on).map((a) => a.pin));
+    selectedBatchAccountPins = enabledAccountPins(accounts);
     $("m-account-checklist").innerHTML = renderAccountChecklistHtml(accounts, selectedBatchAccountPins, "m-acc-pin");
     updateDetectAccountSelectedNote(accounts);
+  }
+  $("btn-m-acc-enabled")?.addEventListener("click", selectEnabledAccounts);
+  $("btn-m-acc-each").addEventListener("click", () => {
+    selectEnabledAccounts();
+    setDetectAccountMode("batch");
   });
   $("btn-m-acc-all")?.addEventListener("click", () => {
     const accounts = findModelEntry(selectedModelId)?.provider?.accounts || [];
