@@ -161,7 +161,7 @@ import {
       advancedOptions: "高级选项（协议覆盖、精确 Effort、服务档位、超时）",
       effort: "精确 Effort 覆盖",
       serviceTier: "服务档位 (Service Tier)",
-      timeoutSec: "首字节超时（秒）",
+      timeoutSec: "首字节及首个数字超时（秒）",
       targetParallel: "样本并发数",
       autoRetryLabel: "失败样本自动补测 1 次",
       bankInSet: "参考库已收录",
@@ -307,7 +307,7 @@ import {
       probing: "正在轻量探测可用协议…",
       probeHit: "探测成功，已切换为：",
       probeMiss: "未找到可用协议，请检查地址与密钥。",
-      running: "检测进行中，正在等待模型生成数字样本…",
+      running: "检测中 · 总耗时",
       cancelled: "已取消检测。",
       probeAuthFailed: "鉴权失败，请检查当前密钥和访问权限。",
       probeRateLimited: "服务限流，请稍后重试。",
@@ -386,7 +386,7 @@ import {
       advancedOptions: "Advanced (protocol, effort, service tier, timeout)",
       effort: "Exact Effort Override",
       serviceTier: "Service Tier",
-      timeoutSec: "First-byte Timeout (s)",
+      timeoutSec: "First byte and first number timeout (s)",
       targetParallel: "Sample Concurrency",
       autoRetryLabel: "Auto-retry failed sample once",
       bankInSet: "In Reference Bank",
@@ -532,7 +532,7 @@ import {
       probing: "Probing protocols…",
       probeHit: "Detected protocol: ",
       probeMiss: "No compatible protocol found.",
-      running: "Running, waiting for model number samples…",
+      running: "Running · Total elapsed",
       cancelled: "Cancelled.",
       probeAuthFailed: "Authentication failed. Check the selected key and permissions.",
       probeRateLimited: "Rate limited. Please try again later.",
@@ -2524,7 +2524,7 @@ import {
             </div>
             <span class="bar"><i class="${barCls}" style="width:${pct}%"></i></span>
             <div class="num">${s.count || 0} / ${s.expected_count || "—"}${
-              s.first_byte_ms != null ? ` · ${Math.round(s.first_byte_ms)}ms` : ""
+              s.first_byte_ms != null ? ` · ${lang === "zh" ? "首字节" : "TTFB"} ${Math.round(s.first_byte_ms)}ms` : ""
             }</div>
             ${usageStr ? `<div class="num">${escapeHtml(usageStr)}</div>` : ""}
             ${s.response_model ? `<div class="num">resp: ${escapeHtml(s.response_model)}</div>` : ""}
@@ -2570,7 +2570,7 @@ import {
       const secs = Math.max(0, (Date.now() - startMs) / 1000).toFixed(1);
       const hint = $("run-hint");
       hint.className = "run-hint";
-      hint.textContent = `${t("running")} (${secs}s)`;
+      hint.textContent = `${t("running")} ${secs}s`;
       hint.hidden = false;
     };
     update();
@@ -2594,10 +2594,16 @@ import {
     const roundUsageStr = fmtUsageSummary(res.usage);
     const accDisplay = res.accountLabel || res.credentialLabel || res.accountPin || "";
     const routing = describeRouting(res);
+    const used = res.analysis?.used_outputs;
+    const preliminary = res.analysis?.decision === "partial" && used > 0 && used < res.samples?.length;
+    const title = preliminary
+      ? (lang === "zh" ? `初步排名 · 已完成 ${used}/${res.samples.length}，暂无校准概率`
+        : `Preliminary ranking · ${used}/${res.samples.length} complete, no calibrated probability`)
+      : verdictLabel(v);
     $("verdict-card").className = `verdict-card ${vTone}`;
     $("verdict-card").innerHTML = `
       <div class="verdict-row">
-        <div class="verdict-title"><span class="dot ${vTone}"></span>${escapeHtml(verdictLabel(v))}</div>
+        <div class="verdict-title"><span class="dot ${vTone}"></span>${escapeHtml(title)}</div>
         <span class="tag ${vTone}">${escapeHtml(fmtPct(v.probability))}</span>
       </div>
       <div class="verdict-meta">
@@ -2792,8 +2798,9 @@ import {
     }
 
     if ($("batch-progress-box")) $("batch-progress-box").hidden = true;
-    const res = job.result;
+    const res = job.result || (isRunning && job.preview);
     if (!res) {
+      if (job.status === "cancelled") $("result-section").hidden = true;
       if (job.error && !isRunning) {
         $("resp-model-warn").hidden = true;
         $("result-section").hidden = false;
@@ -4307,6 +4314,7 @@ import {
       updateAnomalyBadge(payload.unreadAnomalies);
     } else if (
       eventName === "manual_started" ||
+      eventName === "manual_preview" ||
       eventName === "manual_batch_update" ||
       eventName === "manual_done" ||
       eventName === "manual_error" ||
