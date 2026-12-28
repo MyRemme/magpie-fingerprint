@@ -339,6 +339,32 @@ describe("index.mjs bootGeneration start/stop/takeover race safety", () => {
   });
 });
 
+test("manual 2/3 preview stays out of history and yields to the final result", async () => {
+  const store = createStore({ dataDir: makeTempDir() });
+  const { promise, resolve } = Promise.withResolvers();
+  const ok = { state: "complete", parsedText: "1, 2" };
+  const jobs = createJobManager({
+    store,
+    runDetectionImpl: async (_, { onSample }) => {
+      onSample(0, ok);
+      onSample(2, ok);
+      await promise;
+      return { samples: [ok, ok, ok], analysis: { decision: "scored" }, verdict: { code: "match" } };
+    },
+    scoreSamplesImpl: async () => ({ analysis: { decision: "partial", used_outputs: 2 } }),
+  });
+  jobs.startManualJob({ sourceMode: "magpie", magpieModelId: "demo/model" });
+  await Bun.sleep(0);
+  expect(jobs.snapshot().manualJob.preview.analysis.used_outputs).toBe(2);
+  expect(store.listHistory().total).toBe(0);
+  resolve();
+  await Bun.sleep(0);
+  expect(jobs.snapshot().manualJob.preview).toBeNull();
+  expect(jobs.snapshot().manualJob.result.analysis.decision).toBe("scored");
+  expect(store.listHistory().total).toBe(1);
+  jobs.stopAll();
+});
+
 describe("manual sample retry cancel and batch cancel completion counts", () => {
   test("cancelling a manual sample retry clears stale result instead of leaving contradictory result", async () => {
     const store = createStore({ dataDir: makeTempDir() });

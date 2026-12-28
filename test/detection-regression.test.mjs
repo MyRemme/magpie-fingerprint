@@ -234,6 +234,91 @@ describe("SDK reference bank loading", () => {
   });
 });
 
+describe("streaming sample deadlines", () => {
+  const originalFetch = globalThis.fetch;
+  afterEach(() => { globalThis.fetch = originalFetch; });
+
+  async function offlineDetector() {
+    const dir = mkdtempSync(join(tmpdir(), "magpie-timeout-"));
+    try {
+      const cache = join(dir, "data.bin");
+      writeFileSync(cache, makeBank("offline").cache);
+      return await loadDetector({ cache, source: [] });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  const delta = text => `data: ${JSON.stringify({ type: "response.output_text.delta", delta: text })}\n\n`;
+  const headers = { "content-type": "text/event-stream" };
+  const config = { ...external, api: "responses", timeout: 5 };
+
+  test("keep-alives cannot satisfy the first-number deadline or cancel sibling samples", async () => {
+    const detector = await offlineDetector();
+    const signals = [];
+    globalThis.fetch = async (_, { signal }) => {
+      signals.push(signal);
+      if (signals.length !== 2) {
+        return new Response(delta("12, ".repeat(400)) + "data: [DONE]\n\n", { headers });
+      }
+      // No abort handler on this stream: the wrapper must cancel its reader.
+      return new Response(new ReadableStream({
+        start(c) { c.enqueue(new TextEncoder().encode(": ping\n\n" + delta("waiting"))); },
+      }), { headers });
+    };
+    const result = await runDetection(config, { detector, totalTimeoutMs: 7000 });
+    expect(result.samples.map(s => s.state)).toEqual(["truncated", "failed", "truncated"]);
+    expect(result.samples[1].error).toContain("first number");
+    expect(signals.map(s => s.aborted)).toEqual([false, true, false]);
+  }, 9000);
+
+  test("a retry uses its own stream slot and ignores repeated counts", async () => {
+    const detector = await offlineDetector();
+    let ticks = 0;
+    let timer;
+    globalThis.fetch = async () => new Response(new ReadableStream({
+      start(c) {
+        const emit = text => c.enqueue(new TextEncoder().encode(delta(text)));
+        emit("1, ");
+        timer = setInterval(() => emit(++ticks === 1 ? "2, " : " "), 20);
+      },
+      cancel() { clearInterval(timer); },
+    }), { headers });
+    try {
+      const { sample } = await runSingleSample(config, { detector, index: 2, stallTimeoutMs: 100, totalTimeoutMs: 1500 });
+      expect(sample.index).toBe(2);
+      expect(sample.count).toBe(2);
+      expect(sample.error).toContain("without another number");
+      expect(sample.state).toBe("failed");
+    } finally {
+      clearInterval(timer);
+    }
+  });
+
+  test("a round deadline scores only completed samples, respecting strict mode", async () => {
+    const detector = {
+      async detect(_, { signal }) {
+        await new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }));
+        return { samples: [
+          { state: "complete", text: "1,2" },
+          { state: "cancelled", text: "unfinished" },
+          { state: "truncated", text: "3,4" },
+        ] };
+      },
+      analyze(outputs) {
+        expect(outputs.map(o => o.text)).toEqual(["1,2", "", "3,4"]);
+        return { ...scored, decision: "partial", probability: null, used_outputs: 2 };
+      },
+    };
+    const options = { detector, totalTimeoutMs: 20 };
+    const res = await runDetection(config, options);
+    expect(res.analysis.used_outputs).toBe(2);
+    expect(res.verdict.decision).toBe("partial");
+    expect(res.samples[1].error).toContain("Total round timeout");
+    expect((await runDetection({ ...config, strict: true }, options)).analysis).toBeNull();
+  });
+});
+
 describe("protocol probe responses", () => {
   const stream = (text) => new Response(text, { headers: { "content-type": "text/event-stream" } });
   const probe = (fetchImpl, overrides = {}) => probeProtocol({ ...external, ...overrides }, { fetchImpl });
