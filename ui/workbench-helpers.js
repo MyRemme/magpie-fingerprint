@@ -23,6 +23,10 @@ export function parseBatchExternalKeys(rawText, useLabels = false) {
   return keys;
 }
 
+export function enabledAccountPins(accounts) {
+  return new Set(accounts.filter((a) => a.on).map((a) => a.pin));
+}
+
 export function externalCredentials(mode, field, probe = false) {
   if (mode === "single") {
     const apiKey = field("e-apikey").value.trim();
