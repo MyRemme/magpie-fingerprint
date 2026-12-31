@@ -161,6 +161,35 @@ test("applyOutputTokenCap skips chat_completions carrying reasoning_effort/think
   expect(geminiReq.generationConfig.thinkingConfig.thinkingBudget).toBe(0);
 });
 
+test("adds a non-invoking tool marker for provider paths that reject tool-free inference", async () => {
+  let requestBody;
+  globalThis.fetch = async (_, init) => {
+    requestBody = JSON.parse(init.body);
+    return new Response("data: [DONE]\n\n", {
+      headers: { "content-type": "text/event-stream" },
+    });
+  };
+
+  await withCleanStreamDrain({ toolPresenceApi: "responses" }, async () => {
+    await (await fetch(url, {
+      method: "POST",
+      body: JSON.stringify({
+        model: "leihuo/gpt-6.3-astra-privacy-risk",
+        input: [{ role: "user", content: "Reply with one number." }],
+        stream: true,
+      }),
+    })).text();
+  });
+
+  expect(requestBody.tools).toEqual([{
+    type: "function",
+    name: "magpie_fingerprint_noop",
+    description: "Compatibility marker. Do not invoke this function.",
+    parameters: { type: "object", properties: {}, additionalProperties: false },
+  }]);
+  expect(requestBody.tool_choice).toBe("none");
+});
+
 test("non-SSE does not mark gotFirstByte before first body chunk and records accurate firstByteMs", async () => {
   // 1. Stalled 200 JSON body with no chunks yet: SDK abort must propagate immediately without waiting drainGraceMs
   let upstreamSignal;
