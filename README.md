@@ -60,11 +60,13 @@ Magpie 模型指纹检测页面插件，基于开源 [`lmfpd-sdk`](https://githu
 
 ## 安装
 
+本仓库维护的 fork 版本从 GitHub 安装：
+
 ```sh
-magpie plugin add magpie-fingerprint
+magpie plugin add github:IMHaoyan/magpie-fingerprint
 ```
 
-安装后在 Magpie 左侧栏打开 **Plugins → 模型指纹检测** 即可使用。
+安装后在 Magpie 左侧栏打开 **Plugins → 模型指纹检测** 即可使用。执行 `magpie plugin add magpie-fingerprint` 会安装 npm 上游版本。
 
 ## 测试
 
@@ -79,4 +81,4 @@ bun test test/
 
 ---
 
-This Magpie plugin uses [`lmfpd-sdk`](https://github.com/Ikaleio/dubias) for model fingerprinting. It supports direct API testing, scheduled checks, per-account alerts, and local reference banks. Single-sample rankings are uncalibrated. Install with `magpie plugin add magpie-fingerprint`.
+This Magpie plugin uses [`lmfpd-sdk`](https://github.com/Ikaleio/dubias) for model fingerprinting. It supports direct API testing, scheduled checks, per-account alerts, and local reference banks. Single-sample rankings are uncalibrated. Install this fork with `magpie plugin add github:IMHaoyan/magpie-fingerprint`. The unqualified command `magpie plugin add magpie-fingerprint` installs the npm upstream package.
